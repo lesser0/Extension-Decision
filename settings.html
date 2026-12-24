@@ -1,0 +1,151 @@
+<div id="decision_settings" class="decision-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b data-decision-i18n="Decision">Decision</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div id="decision_version_warning" class="decision-warning" hidden data-decision-i18n="Requires SillyTavern 1.20.0 or newer.">
+                Requires SillyTavern 1.20.0 or newer.
+            </div>
+
+            <details class="decision-connection-section">
+                <summary class="decision-connection-summary">
+                    <span data-decision-i18n="Connection">Connection</span>
+                </summary>
+                <div class="decision-connection-body">
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_api_format" data-decision-i18n="API Format">API Format</label>
+                        <select id="decision_api_format" class="text_pole">
+                            <option value="gemini" data-decision-i18n="Gemini Decisions">Gemini Decisions</option>
+                            <option value="jev" data-decision-i18n="Jev / System One">Jev / System One</option>
+                            <option value="openai" data-decision-i18n="OpenAI Decisions">OpenAI Decisions</option>
+                        </select>
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_api_endpoint" data-decision-i18n="API Endpoint (optional)">
+                            API Endpoint (optional)
+                        </label>
+                        <input id="decision_api_endpoint" type="url" class="text_pole" />
+                        <div id="decision_endpoint_warning" class="decision-warning" hidden data-decision-i18n="Invalid API endpoint URL.">
+                            Invalid API endpoint URL.
+                        </div>
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_auth_mode" data-decision-i18n="Auth Method">Auth Method</label>
+                        <select id="decision_auth_mode" class="text_pole">
+                            <option value="x-goog-api-key">x-goog-api-key</option>
+                            <option value="bearer">Authorization: Bearer</option>
+                        </select>
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" data-decision-i18n="API Key">API Key</label>
+                        <div class="decision-key-row">
+                            <div id="decision_key_button_container" class="decision-key-button-container"></div>
+                            <span id="decision_key_status" class="decision-key-status"></span>
+                            <button id="decision_test_connection" type="button" class="menu_button decision-test-btn" data-decision-i18n="Test Connection">
+                                Test Connection
+                            </button>
+                        </div>
+                        <small class="decision-hint" data-decision-i18n="Multiple keys rotate automatically">
+                            Multiple keys rotate automatically
+                        </small>
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_model" data-decision-i18n="Model (optional)">
+                            Model (optional)
+                        </label>
+                        <input id="decision_model" type="text" class="text_pole" />
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_max_context_length" data-decision-i18n="Max Context Length (optional)">
+                            Max Context Length (optional)
+                        </label>
+                        <input id="decision_max_context_length" type="number" class="text_pole" min="1024" max="2000000" step="1" />
+                        <small class="decision-hint" data-decision-i18n="Includes context and questions">
+                            Includes context and questions
+                        </small>
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_question_context_reserve" data-decision-i18n="Question Context Reserve (optional)">
+                            Question Context Reserve (optional)
+                        </label>
+                        <input id="decision_question_context_reserve" type="number" class="text_pole" min="64" max="2000000" step="1" />
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_max_questions_per_request" data-decision-i18n="Max Questions per Batch (optional)">
+                            Max Questions per Batch (optional)
+                        </label>
+                        <input id="decision_max_questions_per_request" type="number" class="text_pole" min="1" max="10000" step="1" />
+                    </div>
+                </div>
+            </details>
+
+            <label class="checkbox_label decision-checkbox-row" for="decision_wi_enabled">
+                <input id="decision_wi_enabled" type="checkbox" />
+                <span data-decision-i18n="Enable for World Info">Enable for World Info</span>
+            </label>
+
+            <div id="decision_wi_recursion_warning" class="decision-warning" hidden></div>
+
+            <div class="decision-field">
+                <label class="decision-label" for="decision_activation_threshold" data-decision-i18n="Activation Threshold">
+                    Activation Threshold
+                </label>
+                <div class="decision-slider-row">
+                    <input id="decision_activation_threshold_range" type="range" min="0" max="1" step="0.01" />
+                    <input id="decision_activation_threshold" type="number" class="text_pole decision-num-input" min="0" max="1" step="0.01" />
+                </div>
+            </div>
+
+            <div class="decision-field">
+                <label class="decision-label" for="decision_confidence_threshold" data-decision-i18n="Confidence Threshold (optional)">
+                    Confidence Threshold (optional)
+                </label>
+                <input id="decision_confidence_threshold" type="number" class="text_pole" min="0" max="1" step="0.01"
+                    placeholder="Leave empty to disable" data-decision-i18n="[placeholder]Leave empty to disable" />
+            </div>
+
+            <div class="decision-field">
+                <label class="decision-label" for="decision_scan_depth" data-decision-i18n="Scan Depth (optional)">
+                    Scan Depth (optional)
+                </label>
+                <input id="decision_scan_depth" type="number" class="text_pole" min="0" max="1000" step="1"
+                    placeholder="Leave empty to use World Info settings" data-decision-i18n="[placeholder]Leave empty to use World Info settings" />
+            </div>
+
+            <div class="decision-field">
+                <label class="decision-label" for="decision_wi_max_recursion_depth" data-decision-i18n="Max Recursion Depth (optional)">
+                    Max Recursion Depth (optional)
+                </label>
+                <input id="decision_wi_max_recursion_depth" type="number" class="text_pole" min="0" max="100" step="1"
+                    placeholder="Leave empty to use World Info recursion" data-decision-i18n="[placeholder]Leave empty to use World Info recursion" />
+                <small class="decision-hint" data-decision-i18n="Follows global Recursive Scan toggle. 0 = no limit.">
+                    Follows global Recursive Scan toggle. 0 = no limit.
+                </small>
+            </div>
+
+            <label class="checkbox_label decision-checkbox-row" for="decision_show_error_toasts">
+                <input id="decision_show_error_toasts" type="checkbox" />
+                <span data-decision-i18n="Show error notifications">Show error notifications</span>
+            </label>
+
+            <div class="decision-field">
+                <label class="checkbox_label decision-checkbox-row" for="decision_debug">
+                    <input id="decision_debug" type="checkbox" />
+                    <span data-decision-i18n="Debug logging">Debug logging</span>
+                </label>
+                <small class="decision-hint" data-decision-i18n="Log to browser console">
+                    Log to browser console
+                </small>
+            </div>
+        </div>
+    </div>
+</div>

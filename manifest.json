@@ -1,0 +1,20 @@
+{
+    "display_name": "Decision",
+    "loading_order": 100,
+    "generate_interceptor": "decisionWorldInfoInterceptor",
+    "js": "index.js",
+    "css": "style.css",
+    "author": "LSR",
+    "version": "0.1.0",
+    "auto_update": true,
+    "minimum_client_version": "1.20.0",
+    "homePage": "https://github.com/lesser0/Extension-Decision",
+    "hooks": {
+        "activate": "onActivate",
+        "clean": "onClean"
+    },
+    "i18n": {
+        "zh-cn": "i18n/zh-cn.json",
+        "zh-tw": "i18n/zh-cn.json"
+    }
+}
