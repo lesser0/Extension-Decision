@@ -87,8 +87,8 @@
 
 ## 实测状态
 
-- **Gemini Decisions**：已配合 SillyTavern 1.20.0+ 及内置 Vector Storage 完成实机测试。
-- **Jev / System One**、**OpenAI Decisions**：协议编码、响应归一化与预算切分已通过单元测试覆盖，尚未进行真实线上端点实测。
+- **Gemini Decisions**、**Jev / System One**：已配合 SillyTavern 1.20.0+ 及内置 Vector Storage 完成实机测试。
+- **OpenAI Decisions**：协议编码、响应归一化与预算切分已通过单元测试覆盖，尚未进行真实线上端点实测。
 - **文本补全连接**：尚未单独进行实机测试。
 
 ## 与原生机制的兼容与回退

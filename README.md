@@ -87,8 +87,8 @@ Install through SillyTavern's built-in extension manager:
 
 ## Testing Status
 
-- **Gemini Decisions**: Live-tested with SillyTavern 1.20.0+ and built-in Vector Storage.
-- **Jev / System One** and **OpenAI Decisions**: Wire encoding, response normalization, and budget splitting are covered by unit tests; live endpoint testing has not yet been performed.
+- **Gemini Decisions** and **Jev / System One**: Live-tested with SillyTavern 1.20.0+ and built-in Vector Storage.
+- **OpenAI Decisions**: Wire encoding, response normalization, and budget splitting are covered by unit tests; live endpoint testing has not yet been performed.
 - **Text Completion connections**: Not separately live-tested.
 
 ## Native Compatibility and Fallback
