@@ -99,6 +99,5 @@
     "{count} keys configured": "已配置 {count} 个密钥",
     "Multiple keys rotate automatically": "多个密钥自动轮流使用",
     "Failed to rotate API key (HTTP {status}).": "轮换 API 密钥失败（HTTP {status}）。",
-    "Context exceeds the single-request limit. Add another API key, increase Max Context Length, or lower Scan Depth.": "上下文超出单次请求上限。请添加多个 API 密钥、增大最大上下文长度，或降低扫描深度。",
     "Show error notifications": "显示错误提示"
 }

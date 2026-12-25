@@ -16,7 +16,6 @@ import {
     buildContextInputs,
 } from './prompt-builder.js';
 import { substituteSideEffectFreeMacros } from './safe-macros.js';
-import { tr } from './i18n.js';
 
 const DEFAULT_SCAN_STATE = Object.freeze({
     NONE: 0,
@@ -337,13 +336,6 @@ export function createWorldInfoScanner(host) {
         if (currentScan === activeScan) {
             currentScan = null;
         }
-    }
-
-    function getApiKeyCount(url) {
-        if (typeof host.getApiKeyCount === 'function') {
-            return Math.max(0, Number(host.getApiKeyCount(url)) || 0);
-        }
-        return host.hasApiKey(url) ? 1 : 0;
     }
 
     function getSkippedReason(type, settings, apiConfig, hasApiKey) {
@@ -819,10 +811,6 @@ export function createWorldInfoScanner(host) {
         const needsContextSplitting = groups.some(group => group.inputs.length > 1);
         const totalSlices = groups.reduce((sum, group) => sum + group.inputs.length, 0);
 
-        if (needsContextSplitting && getApiKeyCount(apiConfig.endpointUrl) <= 1) {
-            throw new Error(tr('Context exceeds the single-request limit. Add another API key, increase Max Context Length, or lower Scan Depth.'));
-        }
-
         const { activationThreshold, confidenceThreshold } = resolveThresholds(settings);
         const debug = Boolean(settings.debug);
 
@@ -895,7 +883,7 @@ export function createWorldInfoScanner(host) {
                 }
             }
 
-            // Multi-key mode: evaluate oversized slices newest-to-oldest, dropping entries activated in earlier slices.
+            // Evaluate oversized slices newest-to-oldest, dropping entries activated in earlier slices.
             for (const group of groups) {
                 if (group.inputs.length <= 1) {
                     continue;

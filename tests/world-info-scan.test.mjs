@@ -66,7 +66,6 @@ function createFakeHost(overrides = {}) {
             ...(overrides.apiConfig ?? {}),
         }),
         hasApiKey: overrides.hasApiKey ?? (() => true),
-        getApiKeyCount: overrides.getApiKeyCount ?? (() => (overrides.apiKeyCount ?? (overrides.hasApiKey && !overrides.hasApiKey() ? 0 : 1))),
         getContext: () => context,
         collectScanInjections: overrides.collectScanInjections ?? (async () => []),
         getAuthorsNoteContext: overrides.getAuthorsNoteContext ?? (() => ({ active: false, moduleName: '2_floating_prompt', position: 1, depth: 4, role: 0 })),
@@ -882,12 +881,11 @@ describe('world-info-scan native fallback on decision error', () => {
         assert.equal(calls.notifyError[0].phase, 'single_step');
     });
 
-    it('forwards maxContextLength and maxQuestionsPerRequest, evaluates multi-key slices newest-to-oldest, and prunes activated entries', async () => {
+    it('forwards maxContextLength and maxQuestionsPerRequest, evaluates oversized slices newest-to-oldest, and prunes activated entries', async () => {
         const e1 = makeEntry({ uid: 1, key: ['k1'], matchCharacterDescription: true, content: 'Recent lore' });
         const e2 = makeEntry({ uid: 2, key: ['k2'], matchCharacterDescription: true, content: 'Older lore' });
         const seenSlices = [];
         const { host, calls } = createFakeHost({
-            apiKeyCount: 2,
             context: {
                 characters: [{ description: 'CARD_HEADER', avatar: 'a.png', name: 'Hero' }],
                 characterId: 0,
@@ -943,7 +941,6 @@ describe('world-info-scan native fallback on decision error', () => {
     it('stops evaluating older slices early when all candidates activate on the newest slice', async () => {
         const e1 = makeEntry({ uid: 1, key: ['k1'], content: 'Lore 1' });
         const { host, calls } = createFakeHost({
-            apiKeyCount: 2,
             apiConfig: {
                 maxContextLength: 1024,
                 maxPerQuestionContext: 1024,
@@ -973,11 +970,11 @@ describe('world-info-scan native fallback on decision error', () => {
         assert.deepEqual(calls.forceActivate[0], [e1]);
     });
 
-    it('rejects single-key oversized context in initial pass without calling API and falls back natively with deferred vector entries', async () => {
+    it('evaluates oversized initial slices sequentially and falls back natively without leaking partial matches on slice error', async () => {
         const e1 = makeEntry({ uid: 1, key: ['kw1'], keysecondary: ['sec1'], content: 'Normal lore' });
         const vecEntry = makeEntry({ uid: 2, key: ['vec'], content: 'Vector lore', vectorized: true });
+        const seenInputs = [];
         const { host, calls } = createFakeHost({
-            apiKeyCount: 1,
             getVectorsWorldInfoState: () => ({ enabledWorldInfo: true, enabledForAll: false }),
             apiConfig: {
                 maxContextLength: 1024,
@@ -985,6 +982,16 @@ describe('world-info-scan native fallback on decision error', () => {
                 maxQuestionsPerRequest: 5,
             },
             wiSettings: { world_info_depth: 5 },
+            evaluateDecisions: async (batches) => {
+                seenInputs.push(batches[0].input);
+                if (seenInputs.length === 1) {
+                    return {
+                        activatedItems: batches[0].questions.filter(q => q.meta === e1),
+                        usage: { requestCount: 1, totalInputTokens: 10 },
+                    };
+                }
+                throw new Error('HTTP 429: TPM limit exceeded');
+            },
         });
 
         const scanner = createWorldInfoScanner(host);
@@ -1001,106 +1008,205 @@ describe('world-info-scan native fallback on decision error', () => {
         const args = makeScanArgs([e1, vecEntry]);
         await scanner.onScanDone(args);
 
-        assert.equal(calls.evaluateDecisions.length, 0);
+        assert.equal(calls.evaluateDecisions.length, 2);
+        assert.match(seenInputs[0], /LATEST_SHORT_MESSAGE/);
+        assert.match(seenInputs[1], /OLD_VERY_LONG_MESSAGE/);
         assert.deepEqual(e1.key, ['kw1']);
         assert.deepEqual(e1.keysecondary, ['sec1']);
         assert.equal(args.state.next, SCAN_STATE.INITIAL);
         assert.equal(calls.forceActivate.length, 1);
-        assert.strictEqual(calls.forceActivate[0][0], vecEntry);
+        assert.deepEqual(calls.forceActivate[0], [vecEntry]);
         assert.equal(calls.notifyError.length, 1);
         assert.equal(calls.notifyError[0].phase, 'scan');
-        assert.match(calls.notifyError[0].error.message, /Context exceeds the single-request limit\./);
+        assert.match(calls.notifyError[0].error.message, /HTTP 429: TPM limit exceeded/);
     });
 
-    it('rejects single-key oversized context in single_step mode without calling API and restores keys and deferred vector entries', async () => {
-        const e1 = makeEntry({ uid: 1, key: ['magic'], keysecondary: ['fire'], content: 'Magic lore' });
-        const vecEntry = makeEntry({ uid: 2, key: ['vec'], content: 'Vector lore', vectorized: true });
-        const { host, calls } = createFakeHost({
-            apiKeyCount: 1,
-            getVectorsWorldInfoState: () => ({ enabledWorldInfo: true, enabledForAll: false }),
-            apiConfig: {
-                maxContextLength: 1024,
-                maxPerQuestionContext: 1024,
-                maxQuestionsPerRequest: 5,
-            },
-            wiSettings: { world_info_depth: 5, world_info_max_recursion_steps: 1 },
-        });
+    it('evaluates oversized single_step slices sequentially across both slice failure fallback and success', async () => {
+        // Failure path: slice 1 matches e1, slice 2 fails with TPM error -> restore keys & replay only vecEntry
+        {
+            const e1 = makeEntry({ uid: 1, key: ['magic'], keysecondary: ['fire'], content: 'Magic lore' });
+            const vecEntry = makeEntry({ uid: 2, key: ['vec'], content: 'Vector lore', vectorized: true });
+            const seenInputs = [];
+            const { host, calls } = createFakeHost({
+                getVectorsWorldInfoState: () => ({ enabledWorldInfo: true, enabledForAll: false }),
+                apiConfig: {
+                    maxContextLength: 1024,
+                    maxPerQuestionContext: 1024,
+                    maxQuestionsPerRequest: 5,
+                },
+                wiSettings: { world_info_depth: 5, world_info_max_recursion_steps: 1 },
+                evaluateDecisions: async (batches) => {
+                    seenInputs.push(batches[0].input);
+                    if (seenInputs.length === 1) {
+                        return {
+                            activatedItems: batches[0].questions.filter(q => q.meta.uid === 1),
+                            usage: { requestCount: 1, totalInputTokens: 10 },
+                        };
+                    }
+                    throw new Error('HTTP 429: TPM limit exceeded');
+                },
+            });
 
-        const scanner = createWorldInfoScanner(host);
-        scanner.prepareForGeneration('normal');
-        await scanner.beginGeneration([
-            { is_user: true, mes: 'OLD_VERY_LONG_MESSAGE ' + 'a'.repeat(1400) },
-            { is_user: true, mes: 'LATEST_SHORT_MESSAGE ' + 'b'.repeat(1400) },
-        ], 'normal');
-        // Order A: first load before Vector Storage force-activate, second load runs single_step.
-        await scanner.onEntriesLoaded({ globalLore: [e1, vecEntry] });
-        const externalEntries = [vecEntry];
-        scanner.onForceActivate(externalEntries);
-        assert.equal(externalEntries.length, 0);
+            const scanner = createWorldInfoScanner(host);
+            scanner.prepareForGeneration('normal');
+            await scanner.beginGeneration([
+                { is_user: true, mes: 'OLD_VERY_LONG_MESSAGE ' + 'a'.repeat(1400) },
+                { is_user: true, mes: 'LATEST_SHORT_MESSAGE ' + 'b'.repeat(1400) },
+            ], 'normal');
+            // Order A: first load before Vector Storage force-activate, second load runs single_step.
+            await scanner.onEntriesLoaded({ globalLore: [e1, vecEntry] });
+            const externalEntries = [vecEntry];
+            scanner.onForceActivate(externalEntries);
+            assert.equal(externalEntries.length, 0);
 
-        await scanner.onEntriesLoaded({ globalLore: [e1, vecEntry] });
+            await scanner.onEntriesLoaded({ globalLore: [e1, vecEntry] });
 
-        assert.equal(calls.evaluateDecisions.length, 0);
-        assert.deepEqual(e1.key, ['magic']);
-        assert.deepEqual(e1.keysecondary, ['fire']);
-        assert.equal(calls.forceActivate.length, 1);
-        assert.strictEqual(calls.forceActivate[0][0], vecEntry);
-        assert.equal(calls.notifyError.length, 1);
-        assert.equal(calls.notifyError[0].phase, 'single_step');
-        assert.match(calls.notifyError[0].error.message, /Context exceeds the single-request limit\./);
+            assert.equal(calls.evaluateDecisions.length, 2);
+            assert.match(seenInputs[0], /LATEST_SHORT_MESSAGE/);
+            assert.match(seenInputs[1], /OLD_VERY_LONG_MESSAGE/);
+            assert.deepEqual(e1.key, ['magic']);
+            assert.deepEqual(e1.keysecondary, ['fire']);
+            assert.equal(calls.forceActivate.length, 1);
+            assert.deepEqual(calls.forceActivate[0], [vecEntry]);
+            assert.equal(calls.notifyError.length, 1);
+            assert.equal(calls.notifyError[0].phase, 'single_step');
+            assert.match(calls.notifyError[0].error.message, /HTTP 429: TPM limit exceeded/);
+        }
+
+        // Success path: all slices succeed sequentially newest-to-oldest and activate matched entries
+        {
+            const e1 = makeEntry({ uid: 1, key: ['magic'], content: 'Magic lore' });
+            const e2 = makeEntry({ uid: 2, key: ['old'], content: 'Old lore' });
+            const seenInputs = [];
+            const { host, calls } = createFakeHost({
+                apiConfig: {
+                    maxContextLength: 1024,
+                    maxPerQuestionContext: 1024,
+                    maxQuestionsPerRequest: 5,
+                },
+                wiSettings: { world_info_depth: 5, world_info_max_recursion_steps: 1 },
+                evaluateDecisions: async (batches) => {
+                    seenInputs.push(batches[0].input);
+                    if (seenInputs.length === 1) {
+                        return {
+                            activatedItems: batches[0].questions.filter(q => q.meta.uid === 1),
+                            usage: { requestCount: 1, totalInputTokens: 10 },
+                        };
+                    }
+                    return {
+                        activatedItems: batches[0].questions.filter(q => q.meta.uid === 2),
+                        usage: { requestCount: 1, totalInputTokens: 10 },
+                    };
+                },
+            });
+
+            const scanner = createWorldInfoScanner(host);
+            await scanner.beginGeneration([
+                { is_user: true, mes: 'OLD_VERY_LONG_MESSAGE ' + 'a'.repeat(1400) },
+                { is_user: true, mes: 'LATEST_SHORT_MESSAGE ' + 'b'.repeat(1400) },
+            ], 'normal');
+            await scanner.onEntriesLoaded({ globalLore: [e1, e2] });
+
+            assert.equal(calls.evaluateDecisions.length, 2);
+            assert.match(seenInputs[0], /LATEST_SHORT_MESSAGE/);
+            assert.match(seenInputs[1], /OLD_VERY_LONG_MESSAGE/);
+            assert.equal(calls.forceActivate.length, 1);
+            assert.deepEqual(calls.forceActivate[0].map(e => e.uid), [1, 2]);
+            assert.equal(calls.notifyError.length, 0);
+        }
     });
 
-    it('rejects before any API call when single-key has mixed single-slice and multi-slice buckets, and allows multiple single-slice buckets', async () => {
-        const shortBucketEntry = makeEntry({ uid: 1, key: ['k1'], scanDepth: 1, content: 'Short bucket' });
-        const oversizedBucketEntry = makeEntry({ uid: 2, key: ['k2'], scanDepth: 5, content: 'Oversized bucket' });
-        const mixedHost = createFakeHost({
-            apiKeyCount: 1,
-            apiConfig: {
-                maxContextLength: 1024,
-                maxPerQuestionContext: 1024,
-                maxQuestionsPerRequest: 5,
-            },
-            wiSettings: { world_info_depth: 5 },
-        });
+    it('runs single-slice buckets before multi-slice buckets and falls back cleanly without leaking matches on slice error', async () => {
+        // Success path: single-slice bucket runs first, then multi-slice bucket newest-to-oldest
+        {
+            const shortBucketEntry = makeEntry({ uid: 1, key: ['k1'], scanDepth: 1, content: 'Short bucket' });
+            const oversizedBucketEntry = makeEntry({ uid: 2, key: ['k2'], scanDepth: 5, content: 'Oversized bucket' });
+            const seenBatches = [];
+            const { host, calls } = createFakeHost({
+                apiConfig: {
+                    maxContextLength: 1024,
+                    maxPerQuestionContext: 1024,
+                    maxQuestionsPerRequest: 5,
+                },
+                wiSettings: { world_info_depth: 5 },
+                evaluateDecisions: async (batches) => {
+                    seenBatches.push(batches.map(b => b.input));
+                    if (seenBatches.length === 1) {
+                        return {
+                            activatedItems: batches[0].questions.filter(q => q.meta === shortBucketEntry),
+                            usage: { requestCount: 1, totalInputTokens: 10 },
+                        };
+                    }
+                    if (seenBatches.length === 3) {
+                        return {
+                            activatedItems: batches[0].questions.filter(q => q.meta === oversizedBucketEntry),
+                            usage: { requestCount: 1, totalInputTokens: 10 },
+                        };
+                    }
+                    return { activatedItems: [], usage: { requestCount: 1, totalInputTokens: 10 } };
+                },
+            });
 
-        const mixedScanner = createWorldInfoScanner(mixedHost.host);
-        await mixedScanner.beginGeneration([
-            { is_user: true, mes: 'OLD_VERY_LONG_MESSAGE ' + 'a'.repeat(2400) },
-            { is_user: true, mes: 'LATEST_SHORT_MESSAGE ' + 'b'.repeat(200) },
-        ], 'normal');
-        await mixedScanner.onEntriesLoaded({ globalLore: [shortBucketEntry, oversizedBucketEntry] });
-        const mixedArgs = makeScanArgs([shortBucketEntry, oversizedBucketEntry]);
-        await mixedScanner.onScanDone(mixedArgs);
+            const scanner = createWorldInfoScanner(host);
+            await scanner.beginGeneration([
+                { is_user: true, mes: 'OLD_VERY_LONG_MESSAGE ' + 'a'.repeat(2400) },
+                { is_user: true, mes: 'LATEST_SHORT_MESSAGE ' + 'b'.repeat(200) },
+            ], 'normal');
+            await scanner.onEntriesLoaded({ globalLore: [shortBucketEntry, oversizedBucketEntry] });
+            await scanner.onScanDone(makeScanArgs([shortBucketEntry, oversizedBucketEntry]));
 
-        assert.equal(mixedHost.calls.evaluateDecisions.length, 0);
-        assert.deepEqual(shortBucketEntry.key, ['k1']);
-        assert.deepEqual(oversizedBucketEntry.key, ['k2']);
-        assert.equal(mixedArgs.state.next, SCAN_STATE.INITIAL);
-        assert.equal(mixedHost.calls.notifyError.length, 1);
+            assert.equal(calls.evaluateDecisions.length, 3);
+            assert.equal(seenBatches[0].length, 1);
+            assert.match(seenBatches[0][0], /LATEST_SHORT_MESSAGE/);
+            assert.doesNotMatch(seenBatches[0][0], /OLD_VERY_LONG_MESSAGE/);
+            assert.match(seenBatches[1][0], /LATEST_SHORT_MESSAGE/);
+            assert.match(seenBatches[2][0], /OLD_VERY_LONG_MESSAGE/);
+            assert.equal(calls.forceActivate.length, 1);
+            assert.deepEqual(calls.forceActivate[0], [shortBucketEntry, oversizedBucketEntry]);
+            assert.equal(calls.notifyError.length, 0);
+        }
 
-        const bucketA = makeEntry({ uid: 3, key: ['k3'], scanDepth: 1, content: 'Bucket A' });
-        const bucketB = makeEntry({ uid: 4, key: ['k4'], scanDepth: 2, content: 'Bucket B' });
-        const singleSliceHost = createFakeHost({
-            apiKeyCount: 1,
-            apiConfig: {
-                maxContextLength: 1024,
-                maxPerQuestionContext: 1024,
-                maxQuestionsPerRequest: 5,
-            },
-            wiSettings: { world_info_depth: 5 },
-        });
+        // Failure path: single-slice bucket succeeds, multi-slice bucket fails -> zero forceActivate and keys restored
+        {
+            const shortBucketEntry = makeEntry({ uid: 1, key: ['k1'], scanDepth: 1, content: 'Short bucket' });
+            const oversizedBucketEntry = makeEntry({ uid: 2, key: ['k2'], scanDepth: 5, content: 'Oversized bucket' });
+            let callIndex = 0;
+            const { host, calls } = createFakeHost({
+                apiConfig: {
+                    maxContextLength: 1024,
+                    maxPerQuestionContext: 1024,
+                    maxQuestionsPerRequest: 5,
+                },
+                wiSettings: { world_info_depth: 5 },
+                evaluateDecisions: async (batches) => {
+                    callIndex++;
+                    if (callIndex === 1) {
+                        return {
+                            activatedItems: batches[0].questions.filter(q => q.meta === shortBucketEntry),
+                            usage: { requestCount: 1, totalInputTokens: 10 },
+                        };
+                    }
+                    throw new Error('HTTP 429: TPM limit exceeded');
+                },
+            });
 
-        const singleSliceScanner = createWorldInfoScanner(singleSliceHost.host);
-        await singleSliceScanner.beginGeneration([
-            { is_user: true, mes: 'Short msg 1' },
-            { is_user: true, mes: 'Short msg 2' },
-        ], 'normal');
-        await singleSliceScanner.onEntriesLoaded({ globalLore: [bucketA, bucketB] });
-        await singleSliceScanner.onScanDone(makeScanArgs([bucketA, bucketB]));
+            const scanner = createWorldInfoScanner(host);
+            await scanner.beginGeneration([
+                { is_user: true, mes: 'OLD_VERY_LONG_MESSAGE ' + 'a'.repeat(2400) },
+                { is_user: true, mes: 'LATEST_SHORT_MESSAGE ' + 'b'.repeat(200) },
+            ], 'normal');
+            await scanner.onEntriesLoaded({ globalLore: [shortBucketEntry, oversizedBucketEntry] });
+            const mixedArgs = makeScanArgs([shortBucketEntry, oversizedBucketEntry]);
+            await scanner.onScanDone(mixedArgs);
 
-        assert.equal(singleSliceHost.calls.evaluateDecisions.length, 1);
-        assert.equal(singleSliceHost.calls.evaluateDecisions[0].batches.length, 2);
-        assert.equal(singleSliceHost.calls.notifyError.length, 0);
+            assert.equal(calls.evaluateDecisions.length, 2);
+            assert.equal(calls.forceActivate.length, 0);
+            assert.deepEqual(shortBucketEntry.key, ['k1']);
+            assert.deepEqual(oversizedBucketEntry.key, ['k2']);
+            assert.equal(mixedArgs.state.next, SCAN_STATE.INITIAL);
+            assert.equal(calls.notifyError.length, 1);
+            assert.match(calls.notifyError[0].error.message, /HTTP 429: TPM limit exceeded/);
+        }
     });
 
     it('forwards questionContextReserve and produces more context slices when reserve is larger', async () => {
@@ -1119,7 +1225,6 @@ describe('world-info-scan native fallback on decision error', () => {
         ];
 
         const smallHost = createFakeHost({
-            apiKeyCount: 2,
             apiConfig: {
                 maxContextLength: 1200,
                 maxPerQuestionContext: 1200,
@@ -1136,7 +1241,6 @@ describe('world-info-scan native fallback on decision error', () => {
             },
         });
         const largeHost = createFakeHost({
-            apiKeyCount: 2,
             apiConfig: {
                 maxContextLength: 1200,
                 maxPerQuestionContext: 1200,
