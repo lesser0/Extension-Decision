@@ -1719,3 +1719,156 @@ describe('world-info-scan Vector Storage deferral & native fallback', () => {
         }
     });
 });
+
+describe('world-info-scan marked keyword overrides', () => {
+    it('extracts ASCII, full-width, and mixed marked primary keys, excludes green-light keys, preserves internal tildes, and resolves macros', async () => {
+        const entry = makeEntry({
+            uid: 1,
+            key: [
+                'dragon',
+                'fire',
+                '~HP在10~20之间~',
+                '～讨论古老遗迹～',
+                '~{{user}}提起{{char}}的过去～',
+                '～当战斗进入尾声~',
+            ],
+            content: 'Conditional lore',
+        });
+
+        let capturedInstructions = '';
+        const { host } = createFakeHost({
+            evaluateDecisions: async (batches) => {
+                capturedInstructions = batches[0].questions[0].instructions;
+                return { activatedItems: [], usage: { requestCount: 1, totalInputTokens: 10 } };
+            },
+        });
+
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+        await scanner.onEntriesLoaded({ globalLore: [entry] });
+        await scanner.onScanDone(makeScanArgs([entry]));
+
+        assert.match(
+            capturedInstructions,
+            /Trigger hints: HP在10~20之间, 讨论古老遗迹, Bob提起Alice的过去, 当战斗进入尾声/,
+        );
+        assert.doesNotMatch(capturedInstructions, /dragon/);
+        assert.doesNotMatch(capturedInstructions, /fire/);
+        assert.doesNotMatch(capturedInstructions, /\{\{user\}\}/);
+        assert.doesNotMatch(capturedInstructions, /\{\{char\}\}/);
+    });
+
+    it('links primary and secondary keys: omits unmarked secondary keys when primary is marked, and keeps marked secondary keys independently', async () => {
+        const primaryMarkedSecondaryUnmarked = makeEntry({
+            uid: 1,
+            selective: true,
+            key: ['normal', '~primary cond~'],
+            keysecondary: ['filter_a', 'filter_b'],
+            content: 'Entry 1',
+        });
+        const bothMarked = makeEntry({
+            uid: 2,
+            selective: true,
+            key: ['normal', '~primary cond~'],
+            keysecondary: ['filter_a', '～secondary cond～'],
+            content: 'Entry 2',
+        });
+        const primaryUnmarkedSecondaryMarked = makeEntry({
+            uid: 3,
+            selective: true,
+            key: ['normal_a', 'normal_b'],
+            keysecondary: ['filter_a', '~secondary only~'],
+            content: 'Entry 3',
+        });
+
+        const instructionsByUid = new Map();
+        const { host } = createFakeHost({
+            evaluateDecisions: async (batches) => {
+                for (const q of batches.flatMap(b => b.questions)) {
+                    instructionsByUid.set(q.meta.uid, q.instructions);
+                }
+                return { activatedItems: [], usage: { requestCount: 1, totalInputTokens: 10 } };
+            },
+        });
+
+        const entries = [primaryMarkedSecondaryUnmarked, bothMarked, primaryUnmarkedSecondaryMarked];
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+        await scanner.onEntriesLoaded({ globalLore: entries });
+        await scanner.onScanDone(makeScanArgs(entries));
+
+        const inst1 = instructionsByUid.get(1);
+        assert.match(inst1, /Trigger hints: primary cond/);
+        assert.doesNotMatch(inst1, /normal/);
+        assert.doesNotMatch(inst1, /Filter condition/);
+
+        const inst2 = instructionsByUid.get(2);
+        assert.match(inst2, /Trigger hints: primary cond/);
+        assert.doesNotMatch(inst2, /normal/);
+        assert.match(inst2, /Filter condition \(AND ANY \(at least one must apply\)\): secondary cond/);
+        assert.doesNotMatch(inst2, /filter_a/);
+
+        const inst3 = instructionsByUid.get(3);
+        assert.match(inst3, /Trigger hints: normal_a, normal_b/);
+        assert.match(inst3, /Filter condition \(AND ANY \(at least one must apply\)\): secondary only/);
+        assert.doesNotMatch(inst3, /filter_a/);
+    });
+
+    it('ignores partial, infix, double-tilde, and whitespace-only tildes without false triggering override', async () => {
+        const partialKeys = ['嗯~', '啊～', '10~20岁', '~约100米', '你好~~'];
+        const doubleAndEmptyKeys = ['normal', '~~deleted~~', '～～删除线～～', '~foo~~', '~~foo~', '~~', '~~~', '~   ~', '～ ～'];
+
+        const e1 = makeEntry({ uid: 1, key: [...partialKeys], content: 'Partial' });
+        const e2 = makeEntry({ uid: 2, key: [...doubleAndEmptyKeys], content: 'Double and empty' });
+
+        const instructionsByUid = new Map();
+        const { host } = createFakeHost({
+            evaluateDecisions: async (batches) => {
+                for (const q of batches.flatMap(b => b.questions)) {
+                    instructionsByUid.set(q.meta.uid, q.instructions);
+                }
+                return { activatedItems: [], usage: { requestCount: 1, totalInputTokens: 10 } };
+            },
+        });
+
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+        await scanner.onEntriesLoaded({ globalLore: [e1, e2] });
+        await scanner.onScanDone(makeScanArgs([e1, e2]));
+
+        assert.match(instructionsByUid.get(1), new RegExp(`Trigger hints: ${partialKeys.join(', ')}`));
+        assert.match(instructionsByUid.get(2), new RegExp(`Trigger hints: ${doubleAndEmptyKeys.map(k => k.trim()).join(', ')}`));
+    });
+
+    it('restores both green-light and marked original keys on native fallback', async () => {
+        const originalKey = ['dragon', '~when fighting a dragon~'];
+        const originalSecondary = ['fire', '～near volcano～'];
+        const entry = makeEntry({
+            uid: 1,
+            selective: true,
+            key: [...originalKey],
+            keysecondary: [...originalSecondary],
+            content: 'Dragon lore',
+        });
+
+        const { host, calls } = createFakeHost({
+            evaluateDecisions: async () => {
+                throw new Error('HTTP 502');
+            },
+        });
+
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration([{ is_user: true, mes: 'dragon fire' }], 'normal');
+        await scanner.onEntriesLoaded({ globalLore: [entry] });
+        assert.deepEqual(entry.key, []);
+        assert.deepEqual(entry.keysecondary, []);
+
+        const args = makeScanArgs([entry]);
+        await scanner.onScanDone(args);
+
+        assert.equal(calls.notifyError.length, 1);
+        assert.equal(args.state.next, SCAN_STATE.INITIAL);
+        assert.deepEqual(entry.key, originalKey);
+        assert.deepEqual(entry.keysecondary, originalSecondary);
+    });
+});

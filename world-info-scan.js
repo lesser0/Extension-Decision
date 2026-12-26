@@ -43,6 +43,9 @@ const MAX_ENTRY_CONTENT_CHARS = 5000;
 const UNLIMITED_RECURSION_SAFETY_CAP = 50;
 const GROUP_GENERATION_MODE_APPEND_DISABLED = 2;
 const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
+// Matches single ASCII `~` or full-width `～` wrapped keywords (including mixed ends),
+// while excluding double-tilde patterns like Markdown strikethrough (`~~...~~`) or bare `~~`.
+const MARKED_KEY_REGEX = /^[~～](?![~～])([\s\S]*?)(?<![~～])[~～]$/;
 
 /**
  * Builds the stable `${world}.${uid}` entry identifier used by SillyTavern World Info.
@@ -511,11 +514,26 @@ export function createWorldInfoScanner(host) {
 
     function prepareKeys(keys, { substituteParams, name1 = '', name2 = '', context }) {
         if (!Array.isArray(keys) || keys.length === 0) {
-            return [];
+            return { keys: [], hasMarked: false };
         }
-        return keys
+        const prepared = keys
             .map(key => substituteSideEffectFreeMacros(String(key ?? ''), { substituteParams, name1, name2, context }).trim())
             .filter(Boolean);
+        const marked = [];
+        for (const item of prepared) {
+            const match = MARKED_KEY_REGEX.exec(item);
+            if (!match) {
+                continue;
+            }
+            const unwrapped = match[1].trim();
+            if (unwrapped) {
+                marked.push(unwrapped);
+            }
+        }
+        return {
+            keys: marked.length > 0 ? marked : prepared,
+            hasMarked: marked.length > 0,
+        };
     }
 
     function buildEntryInstructions(entry, { originalKeys, substituteParams, name1 = '', name2 = '', context }) {
@@ -528,15 +546,15 @@ export function createWorldInfoScanner(host) {
             lines.push(`Title: ${title}`);
         }
 
-        const primaryKeys = prepareKeys(originalKeys?.key, { substituteParams, name1, name2, context });
-        if (primaryKeys.length > 0) {
-            lines.push(`Trigger hints: ${primaryKeys.join(', ')}`);
+        const primary = prepareKeys(originalKeys?.key, { substituteParams, name1, name2, context });
+        if (primary.keys.length > 0) {
+            lines.push(`Trigger hints: ${primary.keys.join(', ')}`);
         }
 
-        const secondaryKeys = prepareKeys(originalKeys?.keysecondary, { substituteParams, name1, name2, context });
-        if (entry?.selective && secondaryKeys.length > 0) {
+        const secondary = prepareKeys(originalKeys?.keysecondary, { substituteParams, name1, name2, context });
+        if (entry?.selective && secondary.keys.length > 0 && (!primary.hasMarked || secondary.hasMarked)) {
             const logicLabel = formatSelectiveLogicLabel(entry?.selectiveLogic ?? wiLogicEnum.AND_ANY);
-            lines.push(`Filter condition (${logicLabel}): ${secondaryKeys.join(', ')}`);
+            lines.push(`Filter condition (${logicLabel}): ${secondary.keys.join(', ')}`);
         }
 
         const promptContent = formatEntryPromptContent(entry, {
