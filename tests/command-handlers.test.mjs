@@ -13,8 +13,8 @@ function makeHarness(initial = {}, overrides = {}) {
         maxRecursionDepth: null,
         ...initial,
     };
-    const warnings = [];
     const errors = [];
+    const outcomes = [];
     const decideCalls = [];
 
     const handlers = createCommandHandlers({
@@ -33,20 +33,22 @@ function makeHarness(initial = {}, overrides = {}) {
                     q_0: { activated: true, noul: 0.87, choice: 'alpha', score: 2 },
                 },
                 activatedIds: ['q_0'],
+                usage: { requestCount: 1, totalInputTokens: 10 },
+                errors: [],
             };
         },
         maxScanDepth: overrides.maxScanDepth ?? 1000,
-        notifyWarning: msg => warnings.push(msg),
         notifyError: msg => errors.push(msg),
+        ...(overrides.useOnOutcome ? { onOutcome: (source, outcome) => outcomes.push({ source, ...outcome }) } : {}),
         ...(overrides.formatObjectReturn ? { formatObjectReturn: overrides.formatObjectReturn } : {}),
     });
 
-    return { handlers, state, warnings, errors, decideCalls };
+    return { handlers, state, errors, outcomes, decideCalls };
 }
 
 describe('command-handlers setting commands', () => {
     it('handles /decision-wi-enabled read, toggle, booleans, and invalid values', () => {
-        const { handlers, state, warnings } = makeHarness({ worldInfoEnabled: true });
+        const { handlers, state, errors } = makeHarness({ worldInfoEnabled: true });
 
         assert.equal(handlers.handleWorldInfoEnabled({}, ''), 'true');
         assert.equal(handlers.handleWorldInfoEnabled({}, 'toggle'), 'false');
@@ -62,12 +64,12 @@ describe('command-handlers setting commands', () => {
         }
 
         assert.equal(handlers.handleWorldInfoEnabled({}, 'maybe'), '');
-        assert.equal(warnings.length, 1);
-        assert.match(warnings[0], /Invalid boolean value: maybe/);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Invalid boolean value: maybe/);
     });
 
     it('handles /decision-threshold read, valid update, and strict validation', () => {
-        const { handlers, state, warnings } = makeHarness({ activationThreshold: 0.4 });
+        const { handlers, state, errors } = makeHarness({ activationThreshold: 0.4 });
 
         assert.equal(handlers.handleThreshold({}, ''), '0.4');
         assert.equal(handlers.handleThreshold({}, '0.75'), '0.75');
@@ -76,12 +78,12 @@ describe('command-handlers setting commands', () => {
         assert.equal(handlers.handleThreshold({}, '1.2'), '');
         assert.equal(handlers.handleThreshold({}, '-0.1'), '');
         assert.equal(handlers.handleThreshold({}, 'bad'), '');
-        assert.equal(warnings.length, 3);
+        assert.equal(errors.length, 3);
         assert.equal(state.activationThreshold, 0.75);
     });
 
     it('handles optional /decision-confidence, /decision-scan-depth, and /decision-wi-max-recursion', () => {
-        const { handlers, state, warnings } = makeHarness({}, { maxScanDepth: 200 });
+        const { handlers, state, errors } = makeHarness({}, { maxScanDepth: 200 });
 
         assert.equal(handlers.handleConfidence({}, ''), '');
         assert.equal(handlers.handleConfidence({}, '0.6'), '0.6');
@@ -104,40 +106,23 @@ describe('command-handlers setting commands', () => {
         assert.equal(state.maxRecursionDepth, null);
         assert.equal(handlers.handleMaxRecursion({}, '101'), '');
 
-        assert.equal(handlers.handleMaxContext({}, ''), '');
-        assert.equal(handlers.handleMaxContext({}, '32000'), '32000');
-        assert.equal(handlers.handleMaxContext({}, 'clear'), '');
-        assert.equal(state.maxContextLength, null);
-        assert.equal(handlers.handleMaxContext({}, '500'), '');
-        assert.equal(handlers.handleMaxContext({}, '2500000'), '');
+        assert.equal(handlers.handleMaxContext, undefined);
+        assert.equal(handlers.handleQuestionReserve, undefined);
+        assert.equal(handlers.handleMaxQuestions, undefined);
 
-        assert.equal(handlers.handleQuestionReserve({}, ''), '');
-        assert.equal(handlers.handleQuestionReserve({}, '8192'), '8192');
-        assert.equal(handlers.handleQuestionReserve({}, 'clear'), '');
-        assert.equal(state.questionContextReserve, null);
-        assert.equal(handlers.handleQuestionReserve({}, '63'), '');
-        assert.equal(handlers.handleQuestionReserve({}, '2500000'), '');
-
-        assert.equal(handlers.handleMaxQuestions({}, ''), '');
-        assert.equal(handlers.handleMaxQuestions({}, '400'), '400');
-        assert.equal(handlers.handleMaxQuestions({}, 'none'), '');
-        assert.equal(state.maxQuestionsPerRequest, null);
-        assert.equal(handlers.handleMaxQuestions({}, '0'), '');
-        assert.equal(handlers.handleMaxQuestions({}, '10001'), '');
-
-        assert.equal(warnings.length, 10);
+        assert.equal(errors.length, 4);
     });
 });
 
 describe('command-handlers /decision-decide', () => {
     it('validates question text, JSON payloads, question types, and criteria JSON', async () => {
-        const { handlers, warnings, decideCalls } = makeHarness();
+        const { handlers, errors, decideCalls } = makeHarness();
 
         assert.equal(await handlers.handleDecide({}, '   '), '');
-        assert.match(warnings.at(-1), /Questions text is required/);
+        assert.match(errors.at(-1), /Questions text is required/);
 
         assert.equal(await handlers.handleDecide({}, '[invalid json]'), '');
-        assert.match(warnings.at(-1), /Invalid JSON for questions/);
+        assert.match(errors.at(-1), /Invalid JSON for questions/);
 
         assert.equal(await handlers.handleDecide({}, '{"a":"Q1"}'), '{"q_0":{"activated":true,"noul":0.87,"choice":"alpha","score":2}}');
         assert.deepEqual(decideCalls.at(-1).questions, { a: 'Q1' });
@@ -146,10 +131,10 @@ describe('command-handlers /decision-decide', () => {
         assert.deepEqual(decideCalls.at(-1).questions, ['Q1', 'Q2']);
 
         assert.equal(await handlers.handleDecide({ type: 'unknown' }, 'Plain Q'), '');
-        assert.match(warnings.at(-1), /Invalid question type: unknown/);
+        assert.match(errors.at(-1), /Invalid question type: unknown/);
 
         assert.equal(await handlers.handleDecide({ type: 'choice', criteria: '{bad}' }, 'Pick one'), '');
-        assert.match(warnings.at(-1), /Invalid JSON for criteria/);
+        assert.match(errors.at(-1), /Invalid JSON for criteria/);
 
         await handlers.handleDecide({ type: 'predicate' }, 'Yes or no?');
         assert.deepEqual(decideCalls.at(-1).questions, {
@@ -167,7 +152,7 @@ describe('command-handlers /decision-decide', () => {
     });
 
     it('parses per-call overrides and short-circuits invalid overrides before calling decide', async () => {
-        const { handlers, warnings, decideCalls } = makeHarness();
+        const { handlers, errors, decideCalls } = makeHarness();
 
         await handlers.handleDecide({
             input: 'ctx',
@@ -216,7 +201,7 @@ describe('command-handlers /decision-decide', () => {
         assert.equal(await handlers.handleDecide({ question_reserve: '10' }, 'Check'), '');
         assert.equal(await handlers.handleDecide({ max_questions: '0' }, 'Check'), '');
         assert.equal(decideCalls.length, callsBefore);
-        assert.equal(warnings.length, 7);
+        assert.equal(errors.length, 7);
     });
 
     it('dispatches all return formats and handles decide errors cleanly', async () => {
@@ -278,6 +263,34 @@ describe('command-handlers /decision-decide', () => {
         }
     });
 
+    it('emits success, warning, and validation error outcomes via onOutcome', async () => {
+        let call = 0;
+        const { handlers, outcomes } = makeHarness({}, {
+            useOnOutcome: true,
+            decide: async () => {
+                call++;
+                return {
+                    results: { q_0: { activated: true, noul: 0.8 } },
+                    activatedIds: ['q_0'],
+                    usage: { requestCount: 1, totalInputTokens: 10 },
+                    errors: call === 2 ? [{ status: 429, keyId: 'k1', message: 'HTTP 429: limit' }] : [],
+                };
+            },
+        });
+
+        assert.equal(await handlers.handleDecide({}, '   '), '');
+        assert.equal(await handlers.handleDecide({ return: 'bool' }, 'Q1'), 'true');
+        assert.equal(await handlers.handleDecide({ return: 'bool' }, 'Q2'), 'true');
+
+        assert.equal(outcomes.length, 3);
+        assert.equal(outcomes[0].source, '/decision-decide');
+        assert.equal(outcomes[0].level, 'error');
+        assert.equal(outcomes[1].level, 'success');
+        assert.equal(outcomes[1].summary, '1/1 activated');
+        assert.equal(outcomes[2].level, 'warning');
+        assert.equal(outcomes[2].errors.length, 1);
+    });
+
     it('catches and reports thrown errors with slash-command source and deduplicates via createErrorReporter', async () => {
         const logs = [];
         const toasts = [];
@@ -298,17 +311,15 @@ describe('command-handlers /decision-decide', () => {
 
         assert.equal(handlers.handleWorldInfoEnabled({}, 'off'), '');
         assert.equal(handlers.handleThreshold({}, '0.8'), '');
-        assert.equal(handlers.handleMaxContext({}, '4096'), '');
         assert.equal(await handlers.handleDecide({}, 'Q'), '');
         assert.equal(reportError('/decision-decide', reqError), false);
 
         assert.deepEqual(toasts, [
-            'Decision (/decision-wi-enabled) failed: storage failed',
-            'Decision (/decision-threshold) failed: storage failed',
-            'Decision (/decision-max-context) failed: storage failed',
-            'Decision (/decision-decide): Request failed: HTTP 500: boom (key ID: k-1)',
+            'Decision (/decision-wi-enabled) failed: storage failed. Click to copy details.',
+            'Decision (/decision-threshold) failed: storage failed. Click to copy details.',
+            'Decision (/decision-decide) failed: HTTP 500: boom. Click to copy details.',
         ]);
-        assert.equal(logs.length, 4);
+        assert.equal(logs.length, 3);
 
         // Fallback without injected onError still includes source label
         const fallbackErrors = [];

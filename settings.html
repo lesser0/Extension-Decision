@@ -14,9 +14,55 @@
                     <span data-decision-i18n="Connection">Connection</span>
                 </summary>
                 <div class="decision-connection-body">
+                    <div class="decision-api-toolbar flex-container alignItemsCenter">
+                        <button id="decision_add_api" type="button" class="menu_button menu_button_icon decision-add-api-btn">
+                            <i class="fa-solid fa-plus"></i>
+                            <span data-decision-i18n="Add API">Add API</span>
+                        </button>
+                    </div>
+                    <small class="decision-hint decision-api-list-hint" data-decision-i18n="Try APIs in order. Failed requests fall back to the next.">
+                        Try APIs in order. Failed requests fall back to the next.
+                    </small>
+                    <div id="decision_api_list" class="decision-api-list flex-container flexFlowColumn"
+                        data-empty-text="No APIs configured" data-decision-i18n="[data-empty-text]No APIs configured"></div>
+                </div>
+            </details>
+
+            <template id="decision_api_row_template">
+                <div class="decision-api-item flex-container flexnowrap alignItemsCenter">
+                    <span class="drag-handle menu-handle" title="Drag to reorder" data-decision-i18n="[title]Drag to reorder">&#9776;</span>
+                    <div class="decision-api-info flex1 overflow-hidden">
+                        <div class="decision-api-name"></div>
+                        <div class="decision-api-meta"></div>
+                    </div>
+                    <div class="decision-api-actions flex-container flexnowrap alignItemsCenter">
+                        <label class="checkbox flex-container decision-api-toggle-wrap">
+                            <input type="checkbox" class="decision-api-enabled" />
+                            <span class="decision-toggle-on fa-solid fa-toggle-on" title="Disable API" data-decision-i18n="[title]Disable API"></span>
+                            <span class="decision-toggle-off fa-solid fa-toggle-off" title="Enable API" data-decision-i18n="[title]Enable API"></span>
+                        </label>
+                        <button type="button" class="menu_button decision-api-edit" title="Edit API" data-decision-i18n="[title]Edit API">
+                            <i class="fa-solid fa-pencil"></i>
+                        </button>
+                        <button type="button" class="menu_button decision-api-delete" title="Delete API" data-decision-i18n="[title]Delete API">
+                            <i class="fa-solid fa-trash"></i>
+                        </button>
+                    </div>
+                </div>
+            </template>
+
+            <template id="decision_api_editor_template">
+                <div class="decision-api-editor">
                     <div class="decision-field">
-                        <label class="decision-label" for="decision_api_format" data-decision-i18n="API Format">API Format</label>
-                        <select id="decision_api_format" class="text_pole">
+                        <label class="decision-label" for="decision_editor_name" data-decision-i18n="Name (optional)">
+                            Name (optional)
+                        </label>
+                        <input id="decision_editor_name" type="text" class="text_pole" />
+                    </div>
+
+                    <div class="decision-field">
+                        <label class="decision-label" for="decision_editor_api_format" data-decision-i18n="API Format">API Format</label>
+                        <select id="decision_editor_api_format" class="text_pole">
                             <option value="gemini" data-decision-i18n="Gemini Decisions">Gemini Decisions</option>
                             <option value="jev" data-decision-i18n="Jev / System One">Jev / System One</option>
                             <option value="openai" data-decision-i18n="OpenAI Decisions">OpenAI Decisions</option>
@@ -24,18 +70,18 @@
                     </div>
 
                     <div class="decision-field">
-                        <label class="decision-label" for="decision_api_endpoint" data-decision-i18n="API Endpoint (optional)">
+                        <label class="decision-label" for="decision_editor_api_endpoint" data-decision-i18n="API Endpoint (optional)">
                             API Endpoint (optional)
                         </label>
-                        <input id="decision_api_endpoint" type="url" class="text_pole" />
-                        <div id="decision_endpoint_warning" class="decision-warning" hidden data-decision-i18n="Invalid API endpoint URL.">
+                        <input id="decision_editor_api_endpoint" type="url" class="text_pole" />
+                        <div id="decision_editor_endpoint_warning" class="decision-warning" hidden data-decision-i18n="Invalid API endpoint URL.">
                             Invalid API endpoint URL.
                         </div>
                     </div>
 
                     <div class="decision-field">
-                        <label class="decision-label" for="decision_auth_mode" data-decision-i18n="Auth Method">Auth Method</label>
-                        <select id="decision_auth_mode" class="text_pole">
+                        <label class="decision-label" for="decision_editor_auth_mode" data-decision-i18n="Auth Method">Auth Method</label>
+                        <select id="decision_editor_auth_mode" class="text_pole">
                             <option value="x-goog-api-key">x-goog-api-key</option>
                             <option value="bearer">Authorization: Bearer</option>
                         </select>
@@ -44,9 +90,9 @@
                     <div class="decision-field">
                         <label class="decision-label" data-decision-i18n="API Key">API Key</label>
                         <div class="decision-key-row">
-                            <div id="decision_key_button_container" class="decision-key-button-container"></div>
-                            <span id="decision_key_status" class="decision-key-status"></span>
-                            <button id="decision_test_connection" type="button" class="menu_button decision-test-btn" data-decision-i18n="Test Connection">
+                            <div id="decision_editor_key_button_container" class="decision-key-button-container"></div>
+                            <span id="decision_editor_key_status" class="decision-key-status"></span>
+                            <button id="decision_editor_test_connection" type="button" class="menu_button decision-test-btn" data-decision-i18n="Test Connection">
                                 Test Connection
                             </button>
                         </div>
@@ -56,37 +102,37 @@
                     </div>
 
                     <div class="decision-field">
-                        <label class="decision-label" for="decision_model" data-decision-i18n="Model (optional)">
+                        <label class="decision-label" for="decision_editor_model" data-decision-i18n="Model (optional)">
                             Model (optional)
                         </label>
-                        <input id="decision_model" type="text" class="text_pole" />
+                        <input id="decision_editor_model" type="text" class="text_pole" />
                     </div>
 
                     <div class="decision-field">
-                        <label class="decision-label" for="decision_max_context_length" data-decision-i18n="Max Context Length (optional)">
+                        <label class="decision-label" for="decision_editor_max_context_length" data-decision-i18n="Max Context Length (optional)">
                             Max Context Length (optional)
                         </label>
-                        <input id="decision_max_context_length" type="number" class="text_pole" min="1024" max="2000000" step="1" />
+                        <input id="decision_editor_max_context_length" type="number" class="text_pole" min="1024" max="2000000" step="1" />
                         <small class="decision-hint" data-decision-i18n="Includes context and questions">
                             Includes context and questions
                         </small>
                     </div>
 
                     <div class="decision-field">
-                        <label class="decision-label" for="decision_question_context_reserve" data-decision-i18n="Question Context Reserve (optional)">
+                        <label class="decision-label" for="decision_editor_question_context_reserve" data-decision-i18n="Question Context Reserve (optional)">
                             Question Context Reserve (optional)
                         </label>
-                        <input id="decision_question_context_reserve" type="number" class="text_pole" min="64" max="2000000" step="1" />
+                        <input id="decision_editor_question_context_reserve" type="number" class="text_pole" min="64" max="2000000" step="1" />
                     </div>
 
                     <div class="decision-field">
-                        <label class="decision-label" for="decision_max_questions_per_request" data-decision-i18n="Max Questions per Batch (optional)">
+                        <label class="decision-label" for="decision_editor_max_questions_per_request" data-decision-i18n="Max Questions per Batch (optional)">
                             Max Questions per Batch (optional)
                         </label>
-                        <input id="decision_max_questions_per_request" type="number" class="text_pole" min="1" max="10000" step="1" />
+                        <input id="decision_editor_max_questions_per_request" type="number" class="text_pole" min="1" max="10000" step="1" />
                     </div>
                 </div>
-            </details>
+            </template>
 
             <label class="checkbox_label decision-checkbox-row" for="decision_wi_enabled">
                 <input id="decision_wi_enabled" type="checkbox" />
@@ -142,8 +188,8 @@
                     <input id="decision_debug" type="checkbox" />
                     <span data-decision-i18n="Debug logging">Debug logging</span>
                 </label>
-                <small class="decision-hint" data-decision-i18n="Log to browser console">
-                    Log to browser console
+                <small class="decision-hint" data-decision-i18n="Log to console and show warning/success notifications">
+                    Log to console and show warning/success notifications
                 </small>
             </div>
         </div>

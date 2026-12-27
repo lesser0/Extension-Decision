@@ -10,6 +10,7 @@ function createFakeHost(overrides = {}) {
         evaluateDecisions: [],
         forceActivate: [],
         notifyError: [],
+        notifyComplete: [],
         hashEntry: [],
         getCharacterFilterContext: 0,
         substituteCalls: [],
@@ -100,8 +101,11 @@ function createFakeHost(overrides = {}) {
         forceActivate: async (entries) => {
             calls.forceActivate.push(entries);
         },
-        notifyError: (phase, error) => {
-            calls.notifyError.push({ phase, error });
+        notifyError: (phase, error, extra) => {
+            calls.notifyError.push({ phase, error, ...(extra ? { extra } : {}) });
+        },
+        notifyComplete: (outcome) => {
+            calls.notifyComplete.push(outcome);
         },
     };
 
@@ -1870,5 +1874,435 @@ describe('world-info-scan marked keyword overrides', () => {
         assert.equal(args.state.next, SCAN_STATE.INITIAL);
         assert.deepEqual(entry.key, originalKey);
         assert.deepEqual(entry.keysecondary, originalSecondary);
+    });
+});
+
+describe('world-info-scan multi-API failover and budget reslicing', () => {
+    it('skips only when no enabled API is valid with a key, and allows scan when a later API has a key', async () => {
+        const apiInvalid = {
+            id: 'inv',
+            name: 'Invalid',
+            apiFormat: 'gemini',
+            endpointUrl: 'ftp://bad.example/v1',
+            isEndpointValid: false,
+            model: 'm0',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 50000,
+            maxPerQuestionContext: 50000,
+            maxQuestionsPerRequest: 1000,
+        };
+        const apiNoKey = {
+            id: 'nk',
+            name: 'NoKey',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://nokey.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'm1',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 50000,
+            maxPerQuestionContext: 50000,
+            maxQuestionsPerRequest: 1000,
+        };
+        const apiValid = {
+            id: 'ok',
+            name: 'Valid',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://ok.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'm2',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 50000,
+            maxPerQuestionContext: 50000,
+            maxQuestionsPerRequest: 1000,
+        };
+
+        const calledApis = [];
+        const { host, calls } = createFakeHost({
+            hasApiKey: url => url === apiValid.endpointUrl,
+        });
+        host.getApiConfigs = () => [apiInvalid, apiNoKey, apiValid];
+        host.evaluateDecisionsOnApi = async (batches, apiConfig) => {
+            calledApis.push(apiConfig.id);
+            const items = batches.flatMap(b => b.questions);
+            return {
+                completedItems: new Set(items),
+                activatedItems: items,
+                usage: { requestCount: 1, totalInputTokens: 10 },
+                error: null,
+            };
+        };
+
+        const entry = makeEntry({ uid: 1, key: ['kw'], content: 'Lore' });
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration([{ is_user: true, mes: 'hello' }], 'normal');
+        await scanner.onEntriesLoaded({ globalLore: [entry] });
+        await scanner.onScanDone(makeScanArgs([entry]));
+
+        assert.deepEqual(calledApis, ['ok']);
+        assert.equal(calls.forceActivate.length, 1);
+    });
+
+    it('repacks remaining older slices when failing over from a small-context API to a large-context API', async () => {
+        const smallApi = {
+            id: 'small',
+            name: 'Small',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://small.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'small-m',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 1024,
+            maxPerQuestionContext: 1024,
+            questionContextReserve: 256,
+            isQuestionContextReserveCustom: true,
+            maxQuestionsPerRequest: 1000,
+        };
+        const largeApi = {
+            id: 'large',
+            name: 'Large',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://large.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'large-m',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 50000,
+            maxPerQuestionContext: 50000,
+            questionContextReserve: 5000,
+            isQuestionContextReserveCustom: true,
+            maxQuestionsPerRequest: 1000,
+        };
+
+        const trace = [];
+        const { host, calls } = createFakeHost({
+            settings: { scanDepth: 10 },
+        });
+        host.getApiConfigs = () => [smallApi, largeApi];
+        host.evaluateDecisionsOnApi = async (batches, apiConfig) => {
+            const batch = batches[0];
+            trace.push({
+                api: apiConfig.id,
+                input: batch.input,
+                uids: batch.questions.map(q => q.meta.uid),
+            });
+            if (apiConfig.id === 'small') {
+                // Succeed newest slice activating uid 1, then fail on the next older slice.
+                if (trace.filter(t => t.api === 'small').length === 1) {
+                    const hit = batch.questions.find(q => q.meta.uid === 1);
+                    return {
+                        completedItems: new Set(batch.questions),
+                        activatedItems: hit ? [hit] : [],
+                        usage: { requestCount: 1, totalInputTokens: 10 },
+                        error: null,
+                    };
+                }
+                return {
+                    completedItems: new Set(),
+                    activatedItems: [],
+                    usage: { requestCount: 0, totalInputTokens: 0 },
+                    error: new Error('HTTP 429'),
+                };
+            }
+            // Large API receives remaining older messages packed into a single request without uid 1.
+            return {
+                completedItems: new Set(batch.questions),
+                activatedItems: batch.questions.filter(q => q.meta.uid === 2),
+                usage: { requestCount: 1, totalInputTokens: 25 },
+                error: null,
+            };
+        };
+
+        const e1 = makeEntry({ uid: 1, key: ['a'], content: 'E1' });
+        const e2 = makeEntry({ uid: 2, key: ['b'], content: 'E2' });
+        const pad = 'X'.repeat(1200);
+        const chat = [
+            { is_user: true, mes: `OLD_1 ${pad}` },
+            { is_user: false, mes: `OLD_2 ${pad}` },
+            { is_user: true, mes: `OLD_3 ${pad}` },
+            { is_user: false, mes: `NEWEST ${pad}` },
+        ];
+
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration(chat, 'normal');
+        await scanner.onEntriesLoaded({ globalLore: [e1, e2] });
+        await scanner.onScanDone(makeScanArgs([e1, e2]));
+
+        const largeCalls = trace.filter(t => t.api === 'large');
+        assert.equal(largeCalls.length, 1);
+        assert.deepEqual(largeCalls[0].uids, [2]);
+        assert.match(largeCalls[0].input, /OLD_1/);
+        assert.match(largeCalls[0].input, /OLD_2/);
+        assert.match(largeCalls[0].input, /OLD_3/);
+        assert.doesNotMatch(largeCalls[0].input, /NEWEST/);
+        assert.deepEqual(calls.forceActivate.map(arr => arr.map(e => e.uid)), [[1, 2]]);
+    });
+
+    it('splits mid-slice partial progress cleanly and reslices unanswered items on a smaller API', async () => {
+        const largeApi = {
+            id: 'large',
+            name: 'Large',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://large.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'large-m',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 50000,
+            maxPerQuestionContext: 50000,
+            maxQuestionsPerRequest: 1000,
+        };
+        const smallApi = {
+            id: 'small',
+            name: 'Small',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://small.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'small-m',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 1024,
+            maxPerQuestionContext: 1024,
+            questionContextReserve: 256,
+            isQuestionContextReserveCustom: true,
+            maxQuestionsPerRequest: 1000,
+        };
+
+        const trace = [];
+        const { host, calls } = createFakeHost({ settings: { scanDepth: 10 } });
+        host.getApiConfigs = () => [largeApi, smallApi];
+        host.evaluateDecisionsOnApi = async (batches, apiConfig) => {
+            const batch = batches[0];
+            trace.push({ api: apiConfig.id, uids: batch.questions.map(q => q.meta.uid) });
+            if (apiConfig.id === 'large') {
+                // Only uid 1 completes (activated); uid 2 fails mid-batch.
+                const hit = batch.questions.find(q => q.meta.uid === 1);
+                return {
+                    completedItems: new Set(hit ? [hit] : []),
+                    activatedItems: hit ? [hit] : [],
+                    usage: { requestCount: 1, totalInputTokens: 20 },
+                    error: new Error('HTTP 502'),
+                };
+            }
+            return {
+                completedItems: new Set(batch.questions),
+                activatedItems: batch.input.includes('M1') ? batch.questions.filter(q => q.meta.uid === 2) : [],
+                usage: { requestCount: 1, totalInputTokens: 10 },
+                error: null,
+            };
+        };
+
+        const e1 = makeEntry({ uid: 1, key: ['a'], content: 'E1' });
+        const e2 = makeEntry({ uid: 2, key: ['b'], content: 'E2' });
+        const pad = 'Y'.repeat(1200);
+        const chat = [
+            { is_user: true, mes: `M1 ${pad}` },
+            { is_user: false, mes: `M2 ${pad}` },
+            { is_user: true, mes: `M3 ${pad}` },
+        ];
+
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration(chat, 'normal');
+        await scanner.onEntriesLoaded({ globalLore: [e1, e2] });
+        await scanner.onScanDone(makeScanArgs([e1, e2]));
+
+        const smallCalls = trace.filter(t => t.api === 'small');
+        assert.ok(smallCalls.length >= 2);
+        assert.ok(smallCalls.every(c => c.uids.length === 1 && c.uids[0] === 2));
+        assert.deepEqual(calls.forceActivate.map(arr => arr.map(e => e.uid)), [[1, 2]]);
+    });
+
+    it('falls back natively without leaking partial activations when every API fails', async () => {
+        const api1 = {
+            id: 'a1',
+            name: 'First',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://a1.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'm1',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 50000,
+            maxPerQuestionContext: 50000,
+            maxQuestionsPerRequest: 1000,
+        };
+        const api2 = {
+            id: 'a2',
+            name: 'Second',
+            apiFormat: 'gemini',
+            endpointUrl: 'https://a2.example/v1/decisions',
+            isEndpointValid: true,
+            model: 'm2',
+            authMode: 'x-goog-api-key',
+            maxContextLength: 50000,
+            maxPerQuestionContext: 50000,
+            maxQuestionsPerRequest: 1000,
+        };
+
+        const { host, calls } = createFakeHost();
+        host.getApiConfigs = () => [api1, api2];
+        host.evaluateDecisionsOnApi = async (batches, apiConfig) => {
+            if (apiConfig.id === 'a1') {
+                const hit = batches[0].questions[0];
+                return {
+                    completedItems: new Set([hit]),
+                    activatedItems: [hit],
+                    usage: { requestCount: 1, totalInputTokens: 10 },
+                    error: new Error('HTTP 500: first'),
+                };
+            }
+            return {
+                completedItems: new Set(),
+                activatedItems: [],
+                usage: { requestCount: 0, totalInputTokens: 0 },
+                error: new Error('HTTP 503: second'),
+            };
+        };
+
+        const e1 = makeEntry({ uid: 1, key: ['kw1'], content: 'E1' });
+        const e2 = makeEntry({ uid: 2, key: ['kw2'], content: 'E2' });
+        const scanner = createWorldInfoScanner(host);
+        await scanner.beginGeneration([{ is_user: true, mes: 'kw1 kw2' }], 'normal');
+        await scanner.onEntriesLoaded({ globalLore: [e1, e2] });
+        const args = makeScanArgs([e1, e2]);
+        await scanner.onScanDone(args);
+
+        assert.equal(calls.forceActivate.length, 0);
+        assert.equal(calls.notifyError.length, 1);
+        assert.match(calls.notifyError[0].error.message, /All configured APIs failed \(2\)/);
+        assert.deepEqual(e1.key, ['kw1']);
+        assert.deepEqual(e2.key, ['kw2']);
+        assert.equal(args.state.next, SCAN_STATE.INITIAL);
+    });
+});
+
+describe('world-info-scan completion notifications and matched entry logs', () => {
+    it('logs activated entry titles and truncated opening snippets in console.debug and keeps 0-match clean', async () => {
+        const debugLogs = [];
+        const origDebug = console.debug;
+        console.debug = (...args) => { debugLogs.push(args[0]); };
+
+        try {
+            const longText = `Opening line\n${'A'.repeat(120)}`;
+            const titled = makeEntry({ uid: 1, comment: 'Dragon Rule', content: longText });
+            const untitled = makeEntry({ uid: 2, comment: '', content: 'Short rule' });
+            const { host } = createFakeHost({
+                evaluateDecisions: async (batches) => ({
+                    activatedItems: batches.flatMap(b => b.questions),
+                    usage: { requestCount: 1, totalInputTokens: 10 },
+                }),
+            });
+
+            const scanner = createWorldInfoScanner(host);
+            await scanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+            await scanner.onEntriesLoaded({ globalLore: [titled, untitled] });
+            await scanner.onScanDone(makeScanArgs([titled, untitled]));
+
+            assert.equal(debugLogs.length, 1);
+            assert.match(debugLogs[0], /matched 2:\n/);
+            assert.match(debugLogs[0], /\[lore\.1\] Dragon Rule: Opening line A+\.\.\./);
+            assert.ok(!debugLogs[0].includes('A'.repeat(90)));
+            assert.match(debugLogs[0], /\[lore\.2\] Short rule/);
+
+            debugLogs.length = 0;
+            const emptyHost = createFakeHost({
+                evaluateDecisions: async () => ({
+                    activatedItems: [],
+                    usage: { requestCount: 1, totalInputTokens: 5 },
+                }),
+            });
+            const emptyScanner = createWorldInfoScanner(emptyHost.host);
+            await emptyScanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+            await emptyScanner.onEntriesLoaded({ globalLore: [titled] });
+            await emptyScanner.onScanDone(makeScanArgs([titled]));
+
+            assert.equal(debugLogs.length, 1);
+            assert.match(debugLogs[0], /matched 0\.$/);
+        } finally {
+            console.debug = origDebug;
+        }
+    });
+
+    it('emits notifyComplete once per scan (success, warning on recovered error, single_step) and passes prior errors on later failure', async () => {
+        // Multi-pass recursion: single warning notification after a recovered initial-pass error
+        {
+            const e1 = makeEntry({ uid: 1, content: 'E1' });
+            const e2 = makeEntry({ uid: 2, content: 'E2' });
+            let round = 0;
+            const { host, calls } = createFakeHost({
+                settings: { maxRecursionDepth: 1 },
+                evaluateDecisions: async (batches) => {
+                    round++;
+                    const items = batches.flatMap(b => b.questions);
+                    return {
+                        activatedItems: round === 1 ? items.filter(i => i.meta === e1) : [],
+                        usage: { requestCount: 1, totalInputTokens: 10 },
+                        errors: round === 1 ? [{ status: 429, keyId: 'k1', message: 'HTTP 429: limit' }] : [],
+                    };
+                },
+            });
+            const sortedEntries = [e1, e2];
+            const scanner = createWorldInfoScanner(host);
+            await scanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+            await scanner.onEntriesLoaded({ globalLore: sortedEntries });
+            await scanner.onScanDone(makeScanArgs(sortedEntries, { loopCount: 1 }));
+            assert.equal(calls.notifyComplete.length, 0);
+
+            await scanner.onScanDone(makeScanArgs(sortedEntries, { activated: [e1], newSuccessful: [e1], loopCount: 2 }));
+            assert.equal(calls.notifyComplete.length, 1);
+            assert.equal(calls.notifyComplete[0].status, 'warning');
+            assert.equal(calls.notifyComplete[0].matchedCount, 1);
+            assert.equal(calls.notifyComplete[0].evaluatedCount, 2);
+            assert.equal(calls.notifyComplete[0].errors.length, 1);
+            assert.equal(calls.notifyComplete[0].errors[0].phase, 'initial');
+        }
+
+        // single_step mode notifies once on success
+        {
+            const e1 = makeEntry({ uid: 1, content: 'E1' });
+            const { host, calls } = createFakeHost({
+                wiSettings: { world_info_max_recursion_steps: 1 },
+                evaluateDecisions: async (batches) => ({
+                    activatedItems: batches.flatMap(b => b.questions),
+                    usage: { requestCount: 1, totalInputTokens: 10 },
+                    errors: [],
+                }),
+            });
+            const scanner = createWorldInfoScanner(host);
+            await scanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+            await scanner.onEntriesLoaded({ globalLore: [e1] });
+            assert.equal(calls.notifyComplete.length, 1);
+            assert.equal(calls.notifyComplete[0].status, 'success');
+            assert.equal(calls.notifyComplete[0].matchedCount, 1);
+        }
+
+        // Later recursion failure passes prior pass errors without duplicate notifyComplete
+        {
+            const e1 = makeEntry({ uid: 1, content: 'E1' });
+            const e2 = makeEntry({ uid: 2, content: 'E2' });
+            let round = 0;
+            const { host, calls } = createFakeHost({
+                settings: { maxRecursionDepth: 2 },
+                evaluateDecisions: async (batches) => {
+                    round++;
+                    if (round === 1) {
+                        const items = batches.flatMap(b => b.questions);
+                        return {
+                            activatedItems: items.filter(i => i.meta === e1),
+                            usage: { requestCount: 1, totalInputTokens: 10 },
+                            errors: [{ status: 429, keyId: 'k1', message: 'HTTP 429: recovered' }],
+                        };
+                    }
+                    throw new Error('HTTP 500: boom');
+                },
+            });
+            const sortedEntries = [e1, e2];
+            const scanner = createWorldInfoScanner(host);
+            await scanner.beginGeneration([{ is_user: true, mes: 'hi' }], 'normal');
+            await scanner.onEntriesLoaded({ globalLore: sortedEntries });
+            await scanner.onScanDone(makeScanArgs(sortedEntries, { loopCount: 1 }));
+            await scanner.onScanDone(makeScanArgs(sortedEntries, { activated: [e1], newSuccessful: [e1], loopCount: 2 }));
+            assert.equal(calls.notifyComplete.length, 0);
+            assert.equal(calls.notifyError.length, 1);
+            assert.equal(calls.notifyError[0].extra?.errors?.length, 1);
+            assert.equal(calls.notifyError[0].extra.errors[0].keyId, 'k1');
+            assert.equal(calls.notifyError[0].extra.errors[0].phase, 'initial');
+            assert.equal(calls.notifyError[0].extra.passPhase, 'recursion #1');
+        }
     });
 });

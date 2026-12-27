@@ -19,21 +19,52 @@ import {
 const SETTINGS_KEY = 'decision';
 const MAX_RECURSION_DEPTH_LIMIT = 100;
 
+export const DEFAULT_API_ENTRY = Object.freeze({
+    id: 'default',
+    name: '',
+    enabled: true,
+    apiFormat: API_FORMATS.GEMINI,
+    apiEndpoint: '',
+    model: '',
+    authMode: AUTH_MODES.X_GOOG_API_KEY,
+    maxContextLength: null,
+    questionContextReserve: null,
+    maxQuestionsPerRequest: null,
+});
+
+const LEGACY_API_KEYS = Object.freeze([
+    'apiFormat',
+    'apiEndpoint',
+    'model',
+    'authMode',
+    'maxContextLength',
+    'questionContextReserve',
+    'maxQuestionsPerRequest',
+]);
+
+const API_ENTRY_FIELDS = Object.freeze({
+    name: 'string',
+    enabled: 'boolean',
+    apiFormat: 'format',
+    apiEndpoint: 'string',
+    model: 'string',
+    authMode: 'authMode',
+    maxContextLength: Object.freeze({ kind: 'optionalInt', min: MIN_CONTEXT_LENGTH, max: MAX_CONTEXT_LENGTH_LIMIT }),
+    questionContextReserve: Object.freeze({ kind: 'optionalInt', min: MIN_QUESTION_CONTEXT_RESERVE, max: MAX_QUESTION_CONTEXT_RESERVE_LIMIT }),
+    maxQuestionsPerRequest: Object.freeze({ kind: 'optionalInt', min: MIN_QUESTIONS_PER_REQUEST, max: MAX_QUESTIONS_PER_REQUEST_LIMIT }),
+});
+
 /**
- * Declarative schema for extension settings.
- * Drives defaults, public projection, patch allowlists, UI coercion, overrides, and numeric bounds.
+ * Per-call-only override specs kept outside top-level persisted settings
+ * so each API entry owns its own context and batch limits.
  */
-const SETTING_SPECS = Object.freeze({
-    apiFormat: Object.freeze({ kind: 'format', defaultValue: API_FORMATS.GEMINI, patchable: false, overridable: false }),
-    apiEndpoint: Object.freeze({ kind: 'string', defaultValue: '', patchable: false, overridable: false }),
-    model: Object.freeze({ kind: 'string', defaultValue: '', patchable: false, overridable: false }),
-    authMode: Object.freeze({ kind: 'authMode', defaultValue: AUTH_MODES.X_GOOG_API_KEY, patchable: false, overridable: false }),
+const CALL_ONLY_OVERRIDE_SPECS = Object.freeze({
     maxContextLength: Object.freeze({
         kind: 'optionalInt',
         defaultValue: null,
         min: MIN_CONTEXT_LENGTH,
         max: MAX_CONTEXT_LENGTH_LIMIT,
-        patchable: true,
+        patchable: false,
         overridable: true,
     }),
     questionContextReserve: Object.freeze({
@@ -41,7 +72,7 @@ const SETTING_SPECS = Object.freeze({
         defaultValue: null,
         min: MIN_QUESTION_CONTEXT_RESERVE,
         max: MAX_QUESTION_CONTEXT_RESERVE_LIMIT,
-        patchable: true,
+        patchable: false,
         overridable: true,
     }),
     maxQuestionsPerRequest: Object.freeze({
@@ -49,8 +80,21 @@ const SETTING_SPECS = Object.freeze({
         defaultValue: null,
         min: MIN_QUESTIONS_PER_REQUEST,
         max: MAX_QUESTIONS_PER_REQUEST_LIMIT,
-        patchable: true,
+        patchable: false,
         overridable: true,
+    }),
+});
+
+/**
+ * Declarative schema for top-level persisted extension settings.
+ * Drives defaults, public projection, patch allowlists, UI coercion, overrides, and numeric bounds.
+ */
+const SETTING_SPECS = Object.freeze({
+    apis: Object.freeze({
+        kind: 'apis',
+        defaultValue: Object.freeze([DEFAULT_API_ENTRY]),
+        patchable: false,
+        overridable: false,
     }),
     worldInfoEnabled: Object.freeze({ kind: 'boolean', defaultValue: true, patchable: true, overridable: false }),
     activationThreshold: Object.freeze({
@@ -90,6 +134,10 @@ const SETTING_SPECS = Object.freeze({
 });
 
 const SETTING_ENTRIES = Object.entries(SETTING_SPECS);
+const ALL_OVERRIDE_SPECS = Object.freeze({
+    ...SETTING_SPECS,
+    ...CALL_ONLY_OVERRIDE_SPECS,
+});
 
 export const DEFAULT_SETTINGS = Object.freeze(
     Object.fromEntries(SETTING_ENTRIES.map(([key, spec]) => [key, spec.defaultValue])),
@@ -100,8 +148,132 @@ const PATCHABLE_SETTINGS_KEYS = Object.freeze(
     SETTING_ENTRIES.filter(([, spec]) => spec.patchable).map(([key]) => key),
 );
 export const OVERRIDABLE_SETTING_KEYS = Object.freeze(
-    SETTING_ENTRIES.filter(([, spec]) => spec.overridable).map(([key]) => key),
+    Object.entries(ALL_OVERRIDE_SPECS).filter(([, spec]) => spec.overridable).map(([key]) => key),
 );
+
+function getNumericSpec(field) {
+    if (Object.hasOwn(ALL_OVERRIDE_SPECS, field)) {
+        return ALL_OVERRIDE_SPECS[field];
+    }
+    return null;
+}
+
+/**
+ * Generates a unique identifier for an API configuration entry.
+ * @returns {string}
+ */
+export function generateApiId() {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+        return globalThis.crypto.randomUUID();
+    }
+    return `api_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/**
+ * Normalizes a raw API entry into a clean, whitelisted non-secret configuration object.
+ * @param {any} raw Raw API entry object
+ * @param {string} [fallbackId='default'] ID used when `raw.id` is missing or blank
+ * @returns {{ id: string, name: string, enabled: boolean, apiFormat: string, apiEndpoint: string, model: string, authMode: string, maxContextLength: number|null, questionContextReserve: number|null, maxQuestionsPerRequest: number|null }}
+ */
+export function normalizeApiEntry(raw, fallbackId = 'default') {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const rawId = typeof src.id === 'string' ? src.id.trim() : '';
+    const rawFormat = String(src.apiFormat ?? DEFAULT_API_ENTRY.apiFormat);
+    const apiFormat = Object.values(API_FORMATS).includes(rawFormat)
+        ? rawFormat
+        : API_FORMATS.GEMINI;
+    const rawAuth = String(src.authMode ?? '');
+    const authMode = Object.values(AUTH_MODES).includes(rawAuth)
+        ? rawAuth
+        : FORMAT_DEFAULTS[apiFormat].authMode;
+
+    return {
+        id: rawId || String(fallbackId || 'default'),
+        name: String(src.name ?? '').trim(),
+        enabled: src.enabled !== false,
+        apiFormat,
+        apiEndpoint: String(src.apiEndpoint ?? '').trim(),
+        model: String(src.model ?? '').trim(),
+        authMode,
+        maxContextLength: clampOptionalInt(src.maxContextLength, MAX_CONTEXT_LENGTH_LIMIT, MIN_CONTEXT_LENGTH),
+        questionContextReserve: clampOptionalInt(src.questionContextReserve, MAX_QUESTION_CONTEXT_RESERVE_LIMIT, MIN_QUESTION_CONTEXT_RESERVE),
+        maxQuestionsPerRequest: clampOptionalInt(src.maxQuestionsPerRequest, MAX_QUESTIONS_PER_REQUEST_LIMIT, MIN_QUESTIONS_PER_REQUEST),
+    };
+}
+
+/**
+ * Creates a new normalized API entry with a generated ID by default.
+ * @param {object} [overrides={}] Partial API entry fields
+ * @returns {ReturnType<typeof normalizeApiEntry>}
+ */
+export function createApiEntry(overrides = {}) {
+    const src = overrides && typeof overrides === 'object' ? overrides : {};
+    return normalizeApiEntry({
+        ...DEFAULT_API_ENTRY,
+        ...src,
+        id: (typeof src.id === 'string' && src.id.trim()) ? src.id.trim() : generateApiId(),
+    });
+}
+
+/**
+ * Returns a whitelisted non-secret copy of a single API entry.
+ * @param {object} entry API entry object
+ * @returns {ReturnType<typeof normalizeApiEntry>}
+ */
+export function projectPublicApiEntry(entry) {
+    return normalizeApiEntry(entry);
+}
+
+/**
+ * Coerces and writes a single field onto an API entry in place.
+ * Changing `apiFormat` automatically syncs `authMode` to that format's default.
+ * @param {object} apiEntry Mutable API entry object
+ * @param {string} field Field name inside an API entry
+ * @param {any} rawValue Raw control value from the DOM
+ * @returns {any} Normalized value stored on `apiEntry`
+ */
+export function applyApiUiSetting(apiEntry, field, rawValue) {
+    if (!Object.hasOwn(API_ENTRY_FIELDS, field)) {
+        throw new RangeError(`Unknown API entry field: ${field}`);
+    }
+    const spec = API_ENTRY_FIELDS[field];
+    if (spec === 'boolean') {
+        apiEntry[field] = Boolean(rawValue);
+        return apiEntry[field];
+    }
+    if (spec === 'string') {
+        apiEntry[field] = String(rawValue ?? '').trim();
+        return apiEntry[field];
+    }
+    if (spec === 'format') {
+        const selected = String(rawValue);
+        const apiFormat = Object.values(API_FORMATS).includes(selected)
+            ? selected
+            : API_FORMATS.GEMINI;
+        apiEntry.apiFormat = apiFormat;
+        apiEntry.authMode = FORMAT_DEFAULTS[apiFormat].authMode;
+        return apiFormat;
+    }
+    if (spec === 'authMode') {
+        const value = String(rawValue);
+        apiEntry.authMode = Object.values(AUTH_MODES).includes(value) ? value : AUTH_MODES.X_GOOG_API_KEY;
+        return apiEntry.authMode;
+    }
+    if (spec && typeof spec === 'object' && spec.kind === 'optionalInt') {
+        apiEntry[field] = clampOptionalInt(rawValue, spec.max, spec.min);
+        return apiEntry[field];
+    }
+    throw new RangeError(`Unknown API entry field: ${field}`);
+}
+
+/**
+ * Returns all enabled API entries in their configured priority order.
+ * @param {object} settings Live settings object
+ * @returns {Array<object>}
+ */
+export function getEnabledApiEntries(settings) {
+    return (Array.isArray(settings?.apis) ? settings.apis : []).filter(entry => entry && entry.enabled !== false);
+}
 
 /**
  * Returns the numeric `{ min, max }` bounds for a setting key, or `null` for non-numeric settings.
@@ -110,7 +282,7 @@ export const OVERRIDABLE_SETTING_KEYS = Object.freeze(
  * @returns {{ min: number, max: number }|null}
  */
 export function getSettingBounds(field, { maxScanDepth = 1000 } = {}) {
-    const spec = Object.hasOwn(SETTING_SPECS, field) ? SETTING_SPECS[field] : null;
+    const spec = getNumericSpec(field);
     if (!spec || typeof spec.min !== 'number') {
         return null;
     }
@@ -128,7 +300,7 @@ export function getSettingBounds(field, { maxScanDepth = 1000 } = {}) {
  * @returns {number|null}
  */
 export function parseStrictSettingValue(field, raw, { maxScanDepth = 1000 } = {}) {
-    const spec = Object.hasOwn(SETTING_SPECS, field) ? SETTING_SPECS[field] : null;
+    const spec = getNumericSpec(field);
     if (!spec) {
         return null;
     }
@@ -142,20 +314,63 @@ export function parseStrictSettingValue(field, raw, { maxScanDepth = 1000 } = {}
     return null;
 }
 
+function normalizeApiList(rawList) {
+    const usedIds = new Set();
+    return rawList.map((entry, idx) => {
+        const fallbackBase = idx === 0 ? 'default' : `api_${idx + 1}`;
+        const normalized = normalizeApiEntry(entry, fallbackBase);
+        let uniqueId = normalized.id;
+        let suffix = 2;
+        while (usedIds.has(uniqueId)) {
+            uniqueId = `${normalized.id}_${suffix++}`;
+        }
+        usedIds.add(uniqueId);
+        return uniqueId === normalized.id ? normalized : { ...normalized, id: uniqueId };
+    });
+}
+
 /**
- * Ensures `extensionSettings[SETTINGS_KEY]` exists and contains all default keys,
- * returning the live object reference.
+ * Ensures `extensionSettings[SETTINGS_KEY]` exists, migrates legacy single-API fields into
+ * `apis[0]`, and backfills missing default keys, returning the live object reference.
  * @param {Record<string, any>} extensionSettings SillyTavern `extensionSettings` bag
  * @returns {Record<string, any>}
  */
 export function readSettings(extensionSettings) {
     if (!extensionSettings[SETTINGS_KEY] || typeof extensionSettings[SETTINGS_KEY] !== 'object') {
-        extensionSettings[SETTINGS_KEY] = { ...DEFAULT_SETTINGS };
+        extensionSettings[SETTINGS_KEY] = {
+            ...DEFAULT_SETTINGS,
+            apis: [{ ...DEFAULT_API_ENTRY }],
+        };
         return extensionSettings[SETTINGS_KEY];
     }
 
     const settings = extensionSettings[SETTINGS_KEY];
+
+    if (!Array.isArray(settings.apis)) {
+        const migrated = normalizeApiEntry({
+            id: 'default',
+            name: '',
+            enabled: true,
+            apiFormat: settings.apiFormat,
+            apiEndpoint: settings.apiEndpoint,
+            model: settings.model,
+            authMode: settings.authMode,
+            maxContextLength: settings.maxContextLength,
+            questionContextReserve: settings.questionContextReserve,
+            maxQuestionsPerRequest: settings.maxQuestionsPerRequest,
+        });
+        settings.apis = [migrated];
+        for (const key of LEGACY_API_KEYS) {
+            delete settings[key];
+        }
+    } else {
+        settings.apis = normalizeApiList(settings.apis);
+    }
+
     for (const [key, defaultValue] of Object.entries(DEFAULT_SETTINGS)) {
+        if (key === 'apis') {
+            continue;
+        }
         if (!Object.hasOwn(settings, key)) {
             settings[key] = defaultValue;
         }
@@ -174,7 +389,11 @@ export function projectPublicSettings(settings) {
     /** @type {Record<string, any>} */
     const projected = {};
     for (const [key, spec] of SETTING_ENTRIES) {
-        projected[key] = spec.kind === 'boolean' ? Boolean(settings[key]) : settings[key];
+        if (spec.kind === 'apis') {
+            projected[key] = (Array.isArray(settings?.apis) ? settings.apis : []).map(projectPublicApiEntry);
+        } else {
+            projected[key] = spec.kind === 'boolean' ? Boolean(settings[key]) : settings[key];
+        }
     }
     return projected;
 }
@@ -200,8 +419,8 @@ export function projectSettingsPatch(patch) {
 }
 
 function assertSettingValue(field, rawValue, { maxScanDepth = 1000 } = {}) {
-    const spec = SETTING_SPECS[field];
-    switch (spec.kind) {
+    const spec = getNumericSpec(field);
+    switch (spec?.kind) {
         case 'boolean':
             return Boolean(rawValue);
         case 'unit':
@@ -251,6 +470,7 @@ export function cleanSettings(extensionSettings) {
 
 /**
  * Resolves per-call evaluation overrides against saved settings without mutating them.
+ * Call-only limit overrides return `undefined` when omitted so each API uses its own configured limits.
  * @param {object} settings Live settings object
  * @param {object} [overrides={}] Per-call option overrides
  * @param {{ maxScanDepth?: number }} [bounds={}] Validation bounds
@@ -260,16 +480,18 @@ export function resolveEffectiveOptions(settings, overrides = {}, { maxScanDepth
     /** @type {Record<string, any>} */
     const effective = {};
     for (const key of OVERRIDABLE_SETTING_KEYS) {
-        effective[key] = overrides[key] !== undefined
-            ? assertSettingValue(key, overrides[key], { maxScanDepth })
-            : settings[key];
+        const isCallOnly = Object.hasOwn(CALL_ONLY_OVERRIDE_SPECS, key);
+        if (overrides[key] !== undefined) {
+            effective[key] = assertSettingValue(key, overrides[key], { maxScanDepth });
+        } else {
+            effective[key] = isCallOnly ? undefined : settings[key];
+        }
     }
     return effective;
 }
 
 /**
- * Coerces and writes a single settings UI control value in place.
- * Centralizes format-to-auth syncing and numeric clamping inside `settings.js`.
+ * Coerces and writes a single top-level settings UI control value in place.
  * @param {object} settings Live settings object to mutate
  * @param {string} field Setting key
  * @param {any} rawValue Raw control value from the DOM
@@ -277,7 +499,7 @@ export function resolveEffectiveOptions(settings, overrides = {}, { maxScanDepth
  * @returns {any} Normalized value stored on `settings`
  */
 export function applyUiSetting(settings, field, rawValue, { maxScanDepth = 1000 } = {}) {
-    if (!Object.hasOwn(SETTING_SPECS, field)) {
+    if (!Object.hasOwn(SETTING_SPECS, field) || field === 'apis') {
         throw new RangeError(`Unknown setting field: ${field}`);
     }
     const spec = SETTING_SPECS[field];
@@ -285,23 +507,6 @@ export function applyUiSetting(settings, field, rawValue, { maxScanDepth = 1000 
         case 'boolean':
             settings[field] = Boolean(rawValue);
             return settings[field];
-        case 'format': {
-            const selected = String(rawValue);
-            const apiFormat = Object.values(API_FORMATS).includes(selected)
-                ? selected
-                : API_FORMATS.GEMINI;
-            settings.apiFormat = apiFormat;
-            settings.authMode = FORMAT_DEFAULTS[apiFormat].authMode;
-            return apiFormat;
-        }
-        case 'string':
-            settings[field] = String(rawValue ?? '').trim();
-            return settings[field];
-        case 'authMode': {
-            const value = String(rawValue);
-            settings.authMode = Object.values(AUTH_MODES).includes(value) ? value : AUTH_MODES.X_GOOG_API_KEY;
-            return settings.authMode;
-        }
         case 'unit':
             settings[field] = clampUnitNumber(rawValue, spec.defaultValue);
             return settings[field];

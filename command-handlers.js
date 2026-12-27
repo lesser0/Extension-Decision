@@ -3,7 +3,7 @@
  * Kept free of browser/SillyTavern imports for standalone testing.
  */
 
-import { QUESTION_TYPES, formatDecisionError } from './decision-api.js';
+import { QUESTION_TYPES, formatDecisionError, formatDecisionToast } from './decision-api.js';
 import { DEFAULT_MAX_SCAN_DEPTH } from './prompt-builder.js';
 import {
     OVERRIDABLE_SETTING_KEYS,
@@ -62,9 +62,9 @@ function defaultIsFalseBoolean(arg) {
  * @param {(arg: string) => boolean} [options.isTrueBoolean] Optional true-boolean token matcher
  * @param {(arg: string) => boolean} [options.isFalseBoolean] Optional false-boolean token matcher
  * @param {(returnType: string, results: any) => string|Promise<string>} [options.formatObjectReturn] Optional non-scalar return formatter
- * @param {(message: string) => void} [options.notifyWarning] Optional warning notifier
  * @param {(message: string) => void} [options.notifyError] Optional error notifier
  * @param {((source: string, error: any) => void)|null} [options.onError=null] Optional deduplicated error reporter
+ * @param {((source: string, outcome: { level: 'error'|'warning'|'success', error?: any, errors?: any[], summary?: string }) => void)|null} [options.onOutcome=null] Optional final outcome notifier
  */
 export function createCommandHandlers({
     getDecisionSettings,
@@ -74,9 +74,9 @@ export function createCommandHandlers({
     isTrueBoolean = defaultIsTrueBoolean,
     isFalseBoolean = defaultIsFalseBoolean,
     formatObjectReturn = (_returnType, results) => JSON.stringify(results),
-    notifyWarning = msg => globalThis.toastr?.warning?.(msg),
     notifyError = msg => globalThis.toastr?.error?.(msg),
     onError = null,
+    onOutcome = null,
 }) {
     function reportCommandError(commandName, error) {
         const source = `/${commandName}`;
@@ -86,6 +86,16 @@ export function createCommandHandlers({
         }
         console.error(`[Decision] ${source} failed:`, error);
         notifyError(formatDecisionError(source, error));
+    }
+
+    function reportValidationError(commandName, message) {
+        const source = `/${commandName}`;
+        const err = new Error(message);
+        if (typeof onOutcome === 'function') {
+            onOutcome(source, { level: 'error', error: err });
+            return;
+        }
+        notifyError(formatDecisionToast(source, { level: 'error', error: err }).message);
     }
     const boundsOptions = { maxScanDepth };
     const formatSettingError = (field) => {
@@ -141,7 +151,7 @@ export function createCommandHandlers({
                 }
                 const parsed = parseStrictSettingValue(field, raw, boundsOptions);
                 if (parsed === null) {
-                    notifyWarning(formatSettingError(field));
+                    reportValidationError(commandName, formatSettingError(field));
                     return '';
                 }
                 const updated = setDecisionSettings({ [field]: parsed });
@@ -156,17 +166,16 @@ export function createCommandHandlers({
     function parseOverride(rawValue, field, allowClear) {
         const text = String(rawValue ?? '').trim();
         if (!text) {
-            return { provided: false, valid: true, value: undefined };
+            return { provided: false, valid: true, value: undefined, error: '' };
         }
         if (allowClear && isClearToken(text)) {
-            return { provided: true, valid: true, value: null };
+            return { provided: true, valid: true, value: null, error: '' };
         }
         const parsed = parseStrictSettingValue(field, text, boundsOptions);
         if (parsed === null) {
-            notifyWarning(formatSettingError(field));
-            return { provided: true, valid: false, value: undefined };
+            return { provided: true, valid: false, value: undefined, error: formatSettingError(field) };
         }
-        return { provided: true, valid: true, value: parsed };
+        return { provided: true, valid: true, value: parsed, error: '' };
     }
 
     function handleWorldInfoEnabled(_args, value) {
@@ -195,7 +204,7 @@ export function createCommandHandlers({
                 setDecisionSettings({ worldInfoEnabled: false });
                 return 'false';
             }
-            notifyWarning(tr('Invalid boolean value: {value}', { value: raw }));
+            reportValidationError('decision-wi-enabled', tr('Invalid boolean value: {value}', { value: raw }));
             return '';
         } catch (error) {
             reportCommandError('decision-wi-enabled', error);
@@ -218,7 +227,7 @@ export function createCommandHandlers({
             }
             const parsed = parseStrictSettingValue('activationThreshold', raw, boundsOptions);
             if (parsed === null) {
-                notifyWarning(formatSettingError('activationThreshold'));
+                reportValidationError('decision-threshold', formatSettingError('activationThreshold'));
                 return '';
             }
             const updated = setDecisionSettings({ activationThreshold: parsed });
@@ -232,9 +241,6 @@ export function createCommandHandlers({
     const handleConfidence = createOptionalSettingHandler('decision-confidence', 'confidenceThreshold');
     const handleScanDepth = createOptionalSettingHandler('decision-scan-depth', 'scanDepth');
     const handleMaxRecursion = createOptionalSettingHandler('decision-wi-max-recursion', 'maxRecursionDepth');
-    const handleMaxContext = createOptionalSettingHandler('decision-max-context', 'maxContextLength');
-    const handleQuestionReserve = createOptionalSettingHandler('decision-question-reserve', 'questionContextReserve');
-    const handleMaxQuestions = createOptionalSettingHandler('decision-max-questions', 'maxQuestionsPerRequest');
 
     async function handleDecide(args, questionsText) {
         try {
@@ -254,7 +260,7 @@ export function createCommandHandlers({
             if (!rawQuestions) {
                 const msg = tr('Questions text is required.');
                 logValidationFailure(msg);
-                notifyWarning(msg);
+                reportValidationError('decision-decide', msg);
                 return '';
             }
 
@@ -268,7 +274,7 @@ export function createCommandHandlers({
                 } catch (error) {
                     const msg = tr('Invalid JSON for questions: {error}', { error: error?.message ?? error });
                     logValidationFailure(msg);
-                    notifyWarning(msg);
+                    reportValidationError('decision-decide', msg);
                     return '';
                 }
             } else if (args?.type || args?.criteria) {
@@ -276,7 +282,7 @@ export function createCommandHandlers({
                 if (!VALID_QUESTION_TYPES.has(qType)) {
                     const msg = tr('Invalid question type: {type}', { type: qType });
                     logValidationFailure(msg);
-                    notifyWarning(msg);
+                    reportValidationError('decision-decide', msg);
                     return '';
                 }
                 /** @type {any} */
@@ -287,7 +293,7 @@ export function createCommandHandlers({
                     } catch (error) {
                         const msg = tr('Invalid JSON for criteria: {error}', { error: error?.message ?? error });
                         logValidationFailure(msg);
-                        notifyWarning(msg);
+                        reportValidationError('decision-decide', msg);
                         return '';
                     }
                 }
@@ -307,7 +313,8 @@ export function createCommandHandlers({
             for (const { arg, field, allowClear } of OVERRIDE_SPECS) {
                 const parsed = parseOverride(args?.[arg], field, allowClear);
                 if (!parsed.valid) {
-                    logValidationFailure(allowClear ? `invalid_${arg}` : formatSettingError(field));
+                    logValidationFailure(allowClear ? `invalid_${arg}` : parsed.error);
+                    reportValidationError('decision-decide', parsed.error);
                     return '';
                 }
                 if (parsed.provided) {
@@ -329,6 +336,18 @@ export function createCommandHandlers({
             }
 
             const outcome = await decide(parsedQuestions, options);
+            const outcomeErrors = Array.isArray(outcome.errors) ? outcome.errors : [];
+            const requestCount = Number(outcome.usage?.requestCount) || 0;
+            if (outcomeErrors.length > 0 || requestCount > 0) {
+                const total = Object.keys(outcome.results ?? {}).length;
+                const activated = Array.isArray(outcome.activatedIds) ? outcome.activatedIds.length : 0;
+                const summary = total > 0 ? tr('{activated}/{total} activated', { activated, total }) : '';
+                onOutcome?.('/decision-decide', {
+                    level: outcomeErrors.length > 0 ? 'warning' : 'success',
+                    errors: outcomeErrors,
+                    summary,
+                });
+            }
             const firstEntry = Object.values(outcome.results)[0];
 
             if (returnType === 'bool') {
@@ -361,9 +380,6 @@ export function createCommandHandlers({
         handleConfidence,
         handleScanDepth,
         handleMaxRecursion,
-        handleMaxContext,
-        handleQuestionReserve,
-        handleMaxQuestions,
         handleDecide,
     };
 }

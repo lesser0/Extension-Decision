@@ -5,7 +5,7 @@
 
 import {
     QUESTION_TYPES,
-    resolveApiConfig,
+    resolveApiConfigs,
     evaluateDecisions as defaultEvaluateDecisions,
 } from './decision-api.js';
 import {
@@ -20,6 +20,7 @@ import {
     applySettingsPatch,
     resolveEffectiveOptions,
 } from './settings.js';
+import { tr } from './i18n.js';
 
 const BUILD_DEFAULT_INPUT_OPTION_KEYS = Object.freeze(['scanDepth']);
 const DECIDE_OPTION_KEYS = Object.freeze(['input', ...OVERRIDABLE_SETTING_KEYS, 'signal']);
@@ -58,6 +59,7 @@ function formatOptionsForDebug(options, allowedKeys) {
  * @param {Function} [host.evaluateDecisions] Optional Decision Engine evaluator seam
  * @param {number} [host.maxScanDepth=DEFAULT_MAX_SCAN_DEPTH] Upper bound for scan depth
  * @param {((source: string, error: any) => void)|null} [host.onError=null] Optional deduplicated error reporter
+ * @param {((source: string, outcome: { level: 'error'|'warning'|'success', error?: any, errors?: any[], summary?: string }) => void)|null} [host.onOutcome=null] Optional final outcome notifier
  */
 export function createDecisionClient({
     getSettings,
@@ -71,6 +73,7 @@ export function createDecisionClient({
     evaluateDecisions = defaultEvaluateDecisions,
     maxScanDepth = DEFAULT_MAX_SCAN_DEPTH,
     onError = null,
+    onOutcome = null,
 }) {
     function wrapPublicCall(source, fn, { isAborted = () => false } = {}) {
         return function (...args) {
@@ -93,16 +96,26 @@ export function createDecisionClient({
             }
         };
     }
+    function summarizeApisForDebug(settings) {
+        return resolveApiConfigs(settings, { enabledOnly: false }).map(cfg => ({
+            id: cfg.id || undefined,
+            name: cfg.name || undefined,
+            enabled: cfg.enabled,
+            apiFormat: cfg.apiFormat,
+            endpointUrl: cfg.endpointUrl,
+            model: cfg.model,
+            authMode: cfg.authMode,
+            maxContextLength: cfg.maxContextLength,
+            questionContextReserve: cfg.questionContextReserve,
+            maxQuestionsPerRequest: cfg.maxQuestionsPerRequest,
+        }));
+    }
+
     function getInheritedDecisionContext(settings) {
-        const apiConfig = resolveApiConfig(settings);
         const wiSettings = getWorldInfoSettings();
         return {
             ...projectPublicSettings(settings),
-            endpointUrl: apiConfig.endpointUrl,
-            resolvedModel: apiConfig.model,
-            resolvedMaxContextLength: apiConfig.maxContextLength,
-            resolvedQuestionContextReserve: apiConfig.questionContextReserve,
-            resolvedMaxQuestionsPerRequest: apiConfig.maxQuestionsPerRequest,
+            resolvedApis: summarizeApisForDebug(settings),
             globalWorldInfoDepth: wiSettings.world_info_depth,
         };
     }
@@ -252,6 +265,7 @@ export function createDecisionClient({
                 input: '',
                 usage: { requestCount: 0, totalInputTokens: 0 },
                 effectiveOptions,
+                errors: [],
             };
         }
 
@@ -259,22 +273,21 @@ export function createDecisionClient({
             ? String(options.input).trim()
             : (await buildDefaultInputInternal({ scanDepth: effectiveScanDepth })).input;
 
-        const apiConfig = resolveApiConfig({
-            ...settings,
-            maxContextLength: effectiveOptions.maxContextLength,
-            questionContextReserve: effectiveOptions.questionContextReserve,
-            maxQuestionsPerRequest: effectiveOptions.maxQuestionsPerRequest,
-        });
+        const apiConfigs = resolveApiConfigs(settings, { enabledOnly: true });
         const outcome = await evaluateDecisions(
             { input: resolvedInput, questions },
             {
-                config: apiConfig,
+                configs: apiConfigs,
                 activationThreshold: effectiveActivationThreshold,
                 confidenceThreshold: effectiveConfidenceThreshold,
+                maxContextLength: effectiveOptions.maxContextLength,
+                questionContextReserve: effectiveOptions.questionContextReserve,
+                maxQuestionsPerRequest: effectiveOptions.maxQuestionsPerRequest,
                 signal: options.signal,
                 debug: Boolean(settings.debug),
             },
         );
+        const errors = Array.isArray(outcome.errors) ? outcome.errors : [];
 
         if (outcome.items.length === 0) {
             return {
@@ -283,6 +296,7 @@ export function createDecisionClient({
                 input: '',
                 usage: outcome.usage,
                 effectiveOptions,
+                errors,
             };
         }
 
@@ -292,7 +306,24 @@ export function createDecisionClient({
             input: resolvedInput,
             usage: outcome.usage,
             effectiveOptions,
+            errors,
         };
+    }
+
+    function notifyDecideOutcome(source, outcome) {
+        const errors = Array.isArray(outcome?.errors) ? outcome.errors : [];
+        const requestCount = Number(outcome?.usage?.requestCount) || 0;
+        if (requestCount === 0 && errors.length === 0) {
+            return;
+        }
+        const total = Object.keys(outcome?.results ?? {}).length;
+        const activated = Array.isArray(outcome?.activatedIds) ? outcome.activatedIds.length : 0;
+        const summary = tr('{activated}/{total} activated', { activated, total });
+        onOutcome?.(source, {
+            level: errors.length > 0 ? 'warning' : 'success',
+            errors,
+            summary,
+        });
     }
 
     function logPublicDecideCall(name, explicitBase, options, allowedOptionKeys = DECIDE_OPTION_KEYS) {
@@ -300,14 +331,7 @@ export function createDecisionClient({
         if (!settings.debug) {
             return;
         }
-        const apiConfig = resolveApiConfig(settings);
         const effectiveOptions = resolveEffectiveOptions(settings, options, { maxScanDepth });
-        const effectiveApiConfig = resolveApiConfig({
-            ...settings,
-            maxContextLength: effectiveOptions.maxContextLength,
-            questionContextReserve: effectiveOptions.questionContextReserve,
-            maxQuestionsPerRequest: effectiveOptions.maxQuestionsPerRequest,
-        });
         console.log(`[Decision][Debug] Call: ${name}`, {
             explicit: {
                 ...explicitBase,
@@ -316,13 +340,7 @@ export function createDecisionClient({
             inherited: getInheritedDecisionContext(settings),
             effective: {
                 ...effectiveOptions,
-                apiFormat: apiConfig.apiFormat,
-                endpointUrl: apiConfig.endpointUrl,
-                model: apiConfig.model,
-                authMode: apiConfig.authMode,
-                maxContextLength: effectiveApiConfig.maxContextLength,
-                questionContextReserve: effectiveApiConfig.questionContextReserve,
-                maxQuestionsPerRequest: effectiveApiConfig.maxQuestionsPerRequest,
+                apis: summarizeApisForDebug(settings).filter(api => api.enabled),
             },
         });
     }
@@ -336,7 +354,10 @@ export function createDecisionClient({
      */
     async function decide(questions, options = {}) {
         logPublicDecideCall('decide', { questions }, options);
-        return runDecide(questions, options);
+        const outcome = await runDecide(questions, options);
+        notifyDecideOutcome('Decision.decide', outcome);
+        const { errors: _errors, ...publicOutcome } = outcome;
+        return publicOutcome;
     }
 
     /**
@@ -352,6 +373,7 @@ export function createDecisionClient({
             { id: 'q_0', type: QUESTION_TYPES.NOUL, instructions, criteria },
             restOptions,
         );
+        notifyDecideOutcome('Decision.decideNoul', outcome);
         const entry = outcome.results.q_0 ?? { noul: null, confidence: null, activated: false, raw: null };
         return {
             noul: entry.noul,
@@ -377,6 +399,7 @@ export function createDecisionClient({
             { id: 'q_0', type: QUESTION_TYPES.CHOICE, instructions, criteria: choicesOrCriteria },
             options,
         );
+        notifyDecideOutcome('Decision.decideChoice', outcome);
         const entry = outcome.results.q_0 ?? {
             choice: null,
             probabilities: null,
@@ -411,6 +434,7 @@ export function createDecisionClient({
             { id: 'q_0', type: QUESTION_TYPES.SCORE, instructions, criteria: levelsOrCriteria },
             options,
         );
+        notifyDecideOutcome('Decision.decideScore', outcome);
         const entry = outcome.results.q_0 ?? {
             score: null,
             probabilities: null,

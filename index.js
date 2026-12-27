@@ -3,7 +3,7 @@ import { getWorldInfoSettings, scan_state, world_info_logic, world_info_position
 import { NOTE_MODULE_NAME, shouldWIAddPrompt, metadata_keys } from '../../../authors-note.js';
 import { evaluateCharacterFilter } from '../../../world-info-character-filter.js';
 import { getRegexedString, regex_placement } from '../../../extensions/regex/engine.js';
-import { getCharaFilename, getStringHash } from '../../../utils.js';
+import { copyText, getCharaFilename, getStringHash } from '../../../utils.js';
 import { getTagKeyForEntity } from '../../../tags.js';
 import { user_avatar } from '../../../personas.js';
 import { GENERATION_TYPE_TRIGGERS } from '../../../constants.js';
@@ -15,9 +15,11 @@ import {
     getProviderRequests,
     resetKeyRotationState,
     resolveApiConfig,
+    resolveApiConfigs,
     hasEndpointApiKey,
     evaluateDecisions,
-    createErrorReporter,
+    evaluateDecisionsOnApi,
+    createNotificationReporter,
 } from './decision-api.js';
 import { createDecisionClient } from './decision-client.js';
 import { substituteSideEffectFreeMacros } from './safe-macros.js';
@@ -89,13 +91,43 @@ const evaluateWithProvider = (batch, options = {}) => evaluateDecisions(batch, {
     transport: options.transport ?? providerTransport,
 });
 
-const reportError = createErrorReporter({
-    notifyError: msg => toastr.error(msg),
-    shouldNotify: () => {
+const evaluateOnApiWithProvider = (batches, apiConfig, options = {}) => evaluateDecisionsOnApi(batches, apiConfig, {
+    ...options,
+    transport: options.transport ?? providerTransport,
+});
+
+async function copyErrorDetails(details) {
+    try {
+        await copyText(details);
+        toastr.info(tr('Copied error details.'), '', { timeOut: 2000, escapeHtml: true });
+    } catch (error) {
+        console.error('[Decision] Failed to copy error details:', error);
+    }
+}
+
+function showDecisionToast({ level, message, details = null }) {
+    const notify = typeof toastr?.[level] === 'function' ? toastr[level].bind(toastr) : toastr.error.bind(toastr);
+    notify(message, '', {
+        escapeHtml: true,
+        ...(details ? { onclick: () => { void copyErrorDetails(details); } } : {}),
+    });
+}
+
+const { reportError, reportOutcome } = createNotificationReporter({
+    notifyToast: showDecisionToast,
+    shouldNotifyError: () => {
         try {
-            return Boolean(getSettings().showErrorToasts);
+            const settings = getSettings();
+            return Boolean(settings.showErrorToasts || settings.debug);
         } catch {
             return true;
+        }
+    },
+    shouldNotifyDebug: () => {
+        try {
+            return Boolean(getSettings().debug);
+        } catch {
+            return false;
         }
     },
 });
@@ -105,22 +137,31 @@ const settingsUi = createSettingsUi({
     getSettings,
     providerTransport,
     onError: reportError,
+    onOutcome: reportOutcome,
 });
 
 /**
  * Returns the persistent extension settings object initialized from defaults.
- * @returns {{ worldInfoEnabled: boolean, apiFormat: string, apiEndpoint: string, model: string, authMode: string, activationThreshold: number, confidenceThreshold: number|null, scanDepth: number|null, maxRecursionDepth: number|null }}
+ * @returns {{ apis: Array<object>, worldInfoEnabled: boolean, activationThreshold: number, confidenceThreshold: number|null, scanDepth: number|null, maxRecursionDepth: number|null, showErrorToasts: boolean, debug: boolean }}
  */
 function getSettings() {
     return readSettings(SillyTavern.getContext().extensionSettings);
 }
 
 /**
- * Returns the resolved API endpoint, model, format, and auth mode from current settings.
+ * Returns the resolved enabled API configs from current settings in priority order.
+ * @returns {ReturnType<typeof resolveApiConfigs>}
+ */
+function getResolvedApiConfigs() {
+    return resolveApiConfigs(getSettings(), { enabledOnly: true });
+}
+
+/**
+ * Returns the first resolved enabled API config, or a default config if none are enabled.
  * @returns {ReturnType<typeof resolveApiConfig>}
  */
 function getResolvedApiConfig() {
-    return resolveApiConfig(getSettings());
+    return getResolvedApiConfigs()[0] ?? resolveApiConfig({});
 }
 
 const decisionClient = createDecisionClient({
@@ -139,6 +180,7 @@ const decisionClient = createDecisionClient({
     evaluateDecisions: evaluateWithProvider,
     maxScanDepth: MAX_SCAN_DEPTH,
     onError: reportError,
+    onOutcome: reportOutcome,
 });
 
 export const {
@@ -224,6 +266,7 @@ const worldInfoScanner = createWorldInfoScanner({
     getSettings,
     getWorldInfoSettings,
     getApiConfig: getResolvedApiConfig,
+    getApiConfigs: getResolvedApiConfigs,
     hasApiKey: url => hasEndpointApiKey(url, providerTransport),
     getContext: () => SillyTavern.getContext(),
     collectScanInjections,
@@ -258,12 +301,23 @@ const worldInfoScanner = createWorldInfoScanner({
     }),
     hashEntry: getStringHash,
     evaluateDecisions: evaluateWithProvider,
+    evaluateDecisionsOnApi: evaluateOnApiWithProvider,
     forceActivate: async (entries) => {
         const { eventSource, eventTypes } = SillyTavern.getContext();
         await eventSource.emit(eventTypes.WORLDINFO_FORCE_ACTIVATE, entries);
     },
-    notifyError: (phase, error) => {
-        reportError(tr('World Info'), error, { phase });
+    notifyError: (phase, error, extra) => {
+        reportError(tr('World Info'), error, { phase }, {
+            errors: extra?.errors ?? [],
+            passPhase: extra?.passPhase,
+        });
+    },
+    notifyComplete: ({ status, matchedCount, evaluatedCount, errors }) => {
+        reportOutcome(tr('World Info'), {
+            level: status,
+            summary: tr('{matched}/{evaluated} matched', { matched: matchedCount, evaluated: evaluatedCount }),
+            errors,
+        });
     },
     constants: {
         scanState: scan_state,
@@ -310,6 +364,7 @@ export async function onActivate() {
         setDecisionSettings: decisionClient.updateSettings,
         decide: decisionClient.runDecide,
         onError: reportError,
+        onOutcome: reportOutcome,
     });
 
     if (typeof eventSource.makeFirst === 'function') {

@@ -48,6 +48,7 @@ function createHarness(overrides = {}) {
         },
         maxScanDepth: overrides.maxScanDepth ?? 1000,
         onError: overrides.onError ?? null,
+        onOutcome: overrides.onOutcome ?? null,
     });
 
     return { client, settings, wiSettings, calls };
@@ -209,16 +210,19 @@ describe('decision-client decide* orchestration', () => {
             assert.equal(noulRes.noul, 0.85);
             assert.equal(noulRes.activated, true);
             assert.deepEqual(calls.evaluate[0].batch.questions.criteria, { true: 'yes', false: 'no' });
-            assert.equal(calls.evaluate[0].options.config.maxContextLength, 2048);
-            assert.equal(calls.evaluate[0].options.config.questionContextReserve, 512);
-            assert.equal(calls.evaluate[0].options.config.maxQuestionsPerRequest, 10);
-            assert.equal(calls.evaluate[0].options.maxContextLength, undefined);
+            assert.equal(calls.evaluate[0].options.configs.length, 1);
+            assert.equal(calls.evaluate[0].options.maxContextLength, 2048);
+            assert.equal(calls.evaluate[0].options.questionContextReserve, 512);
+            assert.equal(calls.evaluate[0].options.maxQuestionsPerRequest, 10);
             assert.equal(settings.activationThreshold, 0.5);
-            assert.equal(settings.maxContextLength, null);
+            assert.equal(settings.apis[0].maxContextLength, null);
 
             const choiceRes = await client.decideChoice('Pick', ['a', 'b']);
             assert.equal(choiceRes.choice, 'a');
             assert.match(choiceRes.input, /latest msg/);
+            assert.equal(calls.evaluate[1].options.maxContextLength, undefined);
+            assert.equal(calls.evaluate[1].options.questionContextReserve, undefined);
+            assert.equal(calls.evaluate[1].options.maxQuestionsPerRequest, undefined);
 
             const scoreRes = await client.decideScore('Rate', ['low', 'high'], { input: 'ctx' });
             assert.equal(scoreRes.score, 1);
@@ -286,5 +290,40 @@ describe('decision-client decide* orchestration', () => {
         await assert.rejects(() => client.decideChoice('Q', ['a', 'b'], { input: 'ctx', signal: controller.signal }));
         await assert.rejects(() => client.decideScore('Q', ['low', 'high'], { input: 'ctx', signal: controller.signal }));
         assert.equal(reported.length, beforeAbortCount);
+    });
+
+    it('emits onOutcome once per public decide* call without leaking errors onto public return objects', async () => {
+        const outcomes = [];
+        let callIndex = 0;
+        const { client } = createHarness({
+            onOutcome: (source, outcome) => outcomes.push({ source, ...outcome }),
+            evaluateDecisions: async () => {
+                callIndex++;
+                return {
+                    results: { q_0: { type: 'noul', noul: 0.9, confidence: 0.8, activated: true, raw: { noul: 0.9 } } },
+                    items: [{ id: 'q_0', activated: true }],
+                    activatedIds: ['q_0'],
+                    usage: { requestCount: 1, totalInputTokens: 12 },
+                    errors: callIndex === 2 ? [{ status: 429, keyId: 'k1', message: 'HTTP 429: limit' }] : [],
+                };
+            },
+        });
+
+        client.getDecisionSettings();
+        await client.decide('');
+        assert.equal(outcomes.length, 0);
+
+        const decideRes = await client.decide('Q1', { input: 'ctx' });
+        assert.equal(Object.hasOwn(decideRes, 'errors'), false);
+        const noulRes = await client.decideNoul('Q2', { input: 'ctx' });
+        assert.equal(noulRes.activated, true);
+
+        assert.equal(outcomes.length, 2);
+        assert.equal(outcomes[0].source, 'Decision.decide');
+        assert.equal(outcomes[0].level, 'success');
+        assert.equal(outcomes[0].summary, '1/1 activated');
+        assert.equal(outcomes[1].source, 'Decision.decideNoul');
+        assert.equal(outcomes[1].level, 'warning');
+        assert.equal(outcomes[1].errors.length, 1);
     });
 });

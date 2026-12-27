@@ -133,10 +133,9 @@ function placeAtExtensionPosition(position, depth, role, text, { beforeLines, af
 }
 
 /**
- * Builds one or more ordered `input` strings for the Decisions API covering the full context
- * without dropping messages or World Info entries. When the combined text exceeds `maxInputTokens`,
- * `additionalLines` are included in every slice while `postContextLines` and chat messages
- * (including `@d` injections) are packed greedily as complete entries in original order.
+ * Builds position-aware context ingredients (`additionalBlock`, ordered atomic `bodyItems`,
+ * and combined `fullText`) without slicing to a token budget yet.
+ * Callers can pass the result to `packContextBodyItems` for each API's budget.
  * @param {object} params Input builder parameters
  * @param {Array<{ role: 'user'|'assistant', content: string }>} params.visibleMessages Non-hidden chat messages ordered oldest to newest
  * @param {number} params.effectiveScanDepth Number of most recent visible messages to include
@@ -146,11 +145,9 @@ function placeAtExtensionPosition(position, depth, role, text, { beforeLines, af
  * @param {Array<{ entry: object, content: string }>} [params.activatedContextEntries=[]] Activated WI entries with prompt regex applied
  * @param {{ active: boolean, moduleName: string, position: number, depth: number, role: number }|null} [params.authorsNoteContext=null] Author's Note placement info
  * @param {boolean} [params.isContinue=false] Whether this generation is a continue request
- * @param {number|null} [params.maxInputTokens=null] Optional token budget per input slice
- * @param {(s: string) => number} [params.estimateTokens=defaultEstimateTokens] Token estimator
- * @returns {string[]}
+ * @returns {{ additionalBlock: string, bodyItems: Array<{ text: string, subTexts: string[]|null }>, fullText: string }}
  */
-export function buildContextInputs({
+export function buildContextParts({
     visibleMessages,
     effectiveScanDepth,
     entry,
@@ -159,8 +156,6 @@ export function buildContextInputs({
     activatedContextEntries = [],
     authorsNoteContext = null,
     isContinue = false,
-    maxInputTokens = null,
-    estimateTokens = defaultEstimateTokens,
 }) {
     const beforeLines = [];
     const afterLines = [];
@@ -341,17 +336,39 @@ export function buildContextInputs({
     }
 
     const fullText = [additionalBlock, ...bodyItems.map(item => item.text)].filter(Boolean).join(ENTRY_SEPARATOR).trim();
+    return { additionalBlock, bodyItems, fullText };
+}
+
+/**
+ * Greedily packs ordered `bodyItems` (keeping `additionalBlock` in every slice) within
+ * `maxInputTokens`, returning slice texts along with their `[startIndex, endIndex)` coverage
+ * in `bodyItems` so callers can repack remaining older items for another API's budget.
+ * @param {{ additionalBlock: string, bodyItems: Array<{ text: string, subTexts: string[]|null }>, fullText: string }} parts Context parts from `buildContextParts`
+ * @param {object} [options={}] Packing options
+ * @param {number|null} [options.maxInputTokens=null] Optional token budget per input slice
+ * @param {(s: string) => number} [options.estimateTokens=defaultEstimateTokens] Token estimator
+ * @returns {Array<{ text: string, startIndex: number, endIndex: number }>}
+ */
+export function packContextBodyItems(
+    { additionalBlock = '', bodyItems = [], fullText = '' },
+    { maxInputTokens = null, estimateTokens = defaultEstimateTokens } = {},
+) {
     if (!fullText) {
         return [];
     }
 
     const tokenEstimator = typeof estimateTokens === 'function' ? estimateTokens : defaultEstimateTokens;
+    const totalEndIndex = bodyItems.length > 0 ? bodyItems.length : 1;
     if (!maxInputTokens || maxInputTokens <= 0 || tokenEstimator(fullText) <= maxInputTokens) {
-        return [fullText];
+        return [{ text: fullText, startIndex: 0, endIndex: totalEndIndex }];
     }
 
     if (bodyItems.length === 0) {
-        return [truncateTextToTokenBudget(additionalBlock, maxInputTokens, { estimate: tokenEstimator })];
+        return [{
+            text: truncateTextToTokenBudget(additionalBlock, maxInputTokens, { estimate: tokenEstimator }),
+            startIndex: 0,
+            endIndex: 1,
+        }];
     }
 
     // Preserve additionalLines in every chunk; only cap it if it would starve body items completely.
@@ -371,21 +388,30 @@ export function buildContextInputs({
     const joinChunk = (parts) => (effectiveAdditional ? [effectiveAdditional, ...parts] : parts).join(ENTRY_SEPARATOR).trim();
     const fitsChunk = (parts) => tokenEstimator(joinChunk(parts)) <= maxInputTokens;
 
-    /** @type {string[]} */
+    /** @type {Array<{ text: string, startIndex: number, endIndex: number }>} */
     const chunks = [];
     /** @type {string[]} */
     let currentParts = [];
     let currentTokens = baseTokens;
+    /** @type {number|null} */
+    let currentStartIndex = null;
+    let currentEndIndex = 0;
 
     const flushCurrent = () => {
         if (currentParts.length > 0) {
-            chunks.push(joinChunk(currentParts));
+            chunks.push({
+                text: joinChunk(currentParts),
+                startIndex: currentStartIndex ?? 0,
+                endIndex: currentEndIndex,
+            });
             currentParts = [];
             currentTokens = baseTokens;
+            currentStartIndex = null;
+            currentEndIndex = 0;
         }
     };
 
-    const pushAtomicText = (text) => {
+    const pushAtomicText = (text, startIndex, endIndex) => {
         if (!text) {
             return;
         }
@@ -395,6 +421,7 @@ export function buildContextInputs({
             if ((isSubAdditive && candidateUpper <= maxInputTokens) || fitsChunk([...currentParts, text])) {
                 currentParts.push(text);
                 currentTokens = candidateUpper;
+                currentEndIndex = Math.max(currentEndIndex, endIndex);
                 return;
             }
             flushCurrent();
@@ -404,6 +431,8 @@ export function buildContextInputs({
         if ((isSubAdditive && singleUpper <= maxInputTokens) || fitsChunk([text])) {
             currentParts.push(text);
             currentTokens = singleUpper;
+            currentStartIndex = startIndex;
+            currentEndIndex = endIndex;
             return;
         }
 
@@ -416,23 +445,61 @@ export function buildContextInputs({
             safeText = truncateTextToTokenBudget(text, singleBodyBudget, { estimate: tokenEstimator });
         }
         if (safeText) {
-            chunks.push(joinChunk([safeText]));
+            chunks.push({
+                text: joinChunk([safeText]),
+                startIndex,
+                endIndex,
+            });
         }
     };
 
-    for (const item of bodyItems) {
+    for (let idx = 0; idx < bodyItems.length; idx++) {
+        const item = bodyItems[idx];
         if (item.subTexts && !fitsChunk([item.text])) {
             // Unpack merged same-depth/same-role @d entries so each complete entry stays intact and ordered.
-            for (const subText of item.subTexts) {
-                pushAtomicText(subText);
+            // Subsequent sub-texts starting a new slice use idx + 1 so failover keeps item[idx] covered for earlier sub-texts.
+            for (let subIdx = 0; subIdx < item.subTexts.length; subIdx++) {
+                const subStartIndex = subIdx === 0 ? idx : idx + 1;
+                pushAtomicText(item.subTexts[subIdx], subStartIndex, idx + 1);
             }
         } else {
-            pushAtomicText(item.text);
+            pushAtomicText(item.text, idx, idx + 1);
         }
     }
 
     flushCurrent();
-    return chunks.length > 0 ? chunks : [truncateTextToTokenBudget(fullText, maxInputTokens, { estimate: tokenEstimator })];
+    return chunks.length > 0
+        ? chunks
+        : [{
+            text: truncateTextToTokenBudget(fullText, maxInputTokens, { estimate: tokenEstimator }),
+            startIndex: 0,
+            endIndex: totalEndIndex,
+        }];
+}
+
+/**
+ * Builds one or more ordered `input` strings for the Decisions API covering the full context
+ * without dropping messages or World Info entries. When the combined text exceeds `maxInputTokens`,
+ * `additionalLines` are included in every slice while `postContextLines` and chat messages
+ * (including `@d` injections) are packed greedily as complete entries in original order.
+ * @param {object} params Input builder parameters
+ * @param {Array<{ role: 'user'|'assistant', content: string }>} params.visibleMessages Non-hidden chat messages ordered oldest to newest
+ * @param {number} params.effectiveScanDepth Number of most recent visible messages to include
+ * @param {object} params.entry Representative entry for the bucket's `match*` flags
+ * @param {object} params.globalScanData Character/persona card scan data
+ * @param {Array<{ key: string, text: string, position: number, depth: number, role: number }>} [params.scanInjections=[]] Scannable extension prompts sorted by key
+ * @param {Array<{ entry: object, content: string }>} [params.activatedContextEntries=[]] Activated WI entries with prompt regex applied
+ * @param {{ active: boolean, moduleName: string, position: number, depth: number, role: number }|null} [params.authorsNoteContext=null] Author's Note placement info
+ * @param {boolean} [params.isContinue=false] Whether this generation is a continue request
+ * @param {number|null} [params.maxInputTokens=null] Optional token budget per input slice
+ * @param {(s: string) => number} [params.estimateTokens=defaultEstimateTokens] Token estimator
+ * @returns {string[]}
+ */
+export function buildContextInputs(params) {
+    return packContextBodyItems(buildContextParts(params), {
+        maxInputTokens: params.maxInputTokens,
+        estimateTokens: params.estimateTokens,
+    }).map(slice => slice.text);
 }
 
 /**

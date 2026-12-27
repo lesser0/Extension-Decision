@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
     DEFAULT_SETTINGS,
+    DEFAULT_API_ENTRY,
     OVERRIDABLE_SETTING_KEYS,
     getSettingBounds,
     parseStrictSettingValue,
@@ -11,6 +12,10 @@ import {
     projectSettingsPatch,
     applySettingsPatch,
     applyUiSetting,
+    applyApiUiSetting,
+    createApiEntry,
+    normalizeApiEntry,
+    getEnabledApiEntries,
     cleanSettings,
     resolveEffectiveOptions,
     resolveThresholds,
@@ -60,13 +65,11 @@ describe('settings persistence & projection', () => {
             secret: 'other-secret',
             apiFormat: 'openai',
             apiEndpoint: 'https://example.test',
+            apis: [],
             unknownField: 123,
         });
         assert.deepEqual(projected, {
             worldInfoEnabled: false,
-            maxContextLength: 32000,
-            questionContextReserve: 8000,
-            maxQuestionsPerRequest: 200,
             activationThreshold: 0.7,
             confidenceThreshold: null,
             scanDepth: 4,
@@ -79,16 +82,23 @@ describe('settings persistence & projection', () => {
     });
 
     it('applies valid patches, ignores unknown or non-programmatic fields, and rejects invalid values', () => {
-        const settings = { ...DEFAULT_SETTINGS };
-        assert.equal(applySettingsPatch(settings, { enabled: false, apiEndpoint: 'https://x.test', apiKey: 'k' }), false);
+        const settings = { ...DEFAULT_SETTINGS, apis: [{ ...DEFAULT_API_ENTRY }] };
+        assert.equal(
+            applySettingsPatch(settings, {
+                enabled: false,
+                apiEndpoint: 'https://x.test',
+                apiKey: 'k',
+                maxContextLength: 32000,
+                questionContextReserve: 4000,
+                maxQuestionsPerRequest: 50,
+            }),
+            false,
+        );
         assert.equal(settings.worldInfoEnabled, true);
-        assert.equal(settings.apiEndpoint, '');
+        assert.equal(settings.apis[0].apiEndpoint, '');
 
         const changed = applySettingsPatch(settings, {
             worldInfoEnabled: false,
-            maxContextLength: 500,
-            questionContextReserve: 10,
-            maxQuestionsPerRequest: 99999,
             activationThreshold: 1.4,
             confidenceThreshold: '0.65',
             scanDepth: 12.9,
@@ -96,9 +106,6 @@ describe('settings persistence & projection', () => {
         }, { maxScanDepth: 1000 });
         assert.equal(changed, true);
         assert.equal(settings.worldInfoEnabled, false);
-        assert.equal(settings.maxContextLength, getSettingBounds('maxContextLength').min);
-        assert.equal(settings.questionContextReserve, getSettingBounds('questionContextReserve').min);
-        assert.equal(settings.maxQuestionsPerRequest, getSettingBounds('maxQuestionsPerRequest').max);
         assert.equal(settings.activationThreshold, 1);
         assert.equal(settings.confidenceThreshold, 0.65);
         assert.equal(settings.scanDepth, 12);
@@ -110,16 +117,10 @@ describe('settings persistence & projection', () => {
         assert.equal(settings.debug, true);
 
         applySettingsPatch(settings, {
-            maxContextLength: null,
-            questionContextReserve: '',
-            maxQuestionsPerRequest: '',
             confidenceThreshold: '',
             scanDepth: null,
             maxRecursionDepth: '   ',
         });
-        assert.equal(settings.maxContextLength, null);
-        assert.equal(settings.questionContextReserve, null);
-        assert.equal(settings.maxQuestionsPerRequest, null);
         assert.equal(settings.confidenceThreshold, null);
         assert.equal(settings.scanDepth, null);
         assert.equal(settings.maxRecursionDepth, null);
@@ -130,12 +131,9 @@ describe('settings persistence & projection', () => {
         assert.throws(() => applySettingsPatch(settings, { confidenceThreshold: true }), RangeError);
         assert.throws(() => applySettingsPatch(settings, { confidenceThreshold: Infinity }), RangeError);
         assert.throws(() => applySettingsPatch(settings, { scanDepth: 'abc' }), RangeError);
-        assert.throws(() => applySettingsPatch(settings, { maxContextLength: 'abc' }), RangeError);
-        assert.throws(() => applySettingsPatch(settings, { questionContextReserve: 'abc' }), RangeError);
-        assert.throws(() => applySettingsPatch(settings, { maxQuestionsPerRequest: true }), RangeError);
     });
 
-    it('resolves per-call overrides without mutating saved settings and cleans storage', () => {
+    it('resolves per-call overrides without mutating saved settings and keeps omitted call-only limits undefined', () => {
         const bag = {};
         const settings = readSettings(bag);
         const effective = resolveEffectiveOptions(settings, {
@@ -149,49 +147,118 @@ describe('settings persistence & projection', () => {
         }, { maxScanDepth: 1000 });
 
         assert.deepEqual(effective, {
-            maxContextLength: 20000,
-            questionContextReserve: 4096,
-            maxQuestionsPerRequest: 250,
             activationThreshold: 0.8,
             confidenceThreshold: 0.9,
             scanDepth: 5,
             maxRecursionDepth: 0,
+            maxContextLength: 20000,
+            questionContextReserve: 4096,
+            maxQuestionsPerRequest: 250,
         });
+
+        const omittedLimits = resolveEffectiveOptions(settings, {});
+        assert.equal(omittedLimits.maxContextLength, undefined);
+        assert.equal(omittedLimits.questionContextReserve, undefined);
+        assert.equal(omittedLimits.maxQuestionsPerRequest, undefined);
+        assert.throws(() => resolveEffectiveOptions(settings, { maxContextLength: 'abc' }), RangeError);
+        assert.throws(() => resolveEffectiveOptions(settings, { questionContextReserve: 'abc' }), RangeError);
+        assert.throws(() => resolveEffectiveOptions(settings, { maxQuestionsPerRequest: true }), RangeError);
+
         assert.deepEqual(settings, DEFAULT_SETTINGS);
 
         cleanSettings(bag);
         assert.equal(Object.hasOwn(bag, 'decision'), false);
     });
+
+    it('migrates legacy single-API fields into apis[0] and preserves explicit empty apis arrays', () => {
+        const legacyBag = {
+            decision: {
+                apiFormat: 'jev',
+                apiEndpoint: 'https://legacy.example/v1',
+                model: 'jev-custom',
+                authMode: 'bearer',
+                maxContextLength: 40000,
+                questionContextReserve: 6000,
+                maxQuestionsPerRequest: 300,
+                activationThreshold: 0.6,
+                customUnknown: 'keep',
+            },
+        };
+        const migrated = readSettings(legacyBag);
+        assert.equal(Array.isArray(migrated.apis), true);
+        assert.equal(migrated.apis.length, 1);
+        assert.deepEqual(migrated.apis[0], {
+            id: 'default',
+            name: '',
+            enabled: true,
+            apiFormat: 'jev',
+            apiEndpoint: 'https://legacy.example/v1',
+            model: 'jev-custom',
+            authMode: 'bearer',
+            maxContextLength: 40000,
+            questionContextReserve: 6000,
+            maxQuestionsPerRequest: 300,
+        });
+        assert.equal(Object.hasOwn(migrated, 'apiFormat'), false);
+        assert.equal(Object.hasOwn(migrated, 'apiEndpoint'), false);
+        assert.equal(Object.hasOwn(migrated, 'model'), false);
+        assert.equal(Object.hasOwn(migrated, 'authMode'), false);
+        assert.equal(Object.hasOwn(migrated, 'maxContextLength'), false);
+        assert.equal(Object.hasOwn(migrated, 'questionContextReserve'), false);
+        assert.equal(Object.hasOwn(migrated, 'maxQuestionsPerRequest'), false);
+        assert.equal(migrated.activationThreshold, 0.6);
+        assert.equal(migrated.customUnknown, 'keep');
+
+        const emptyBag = { decision: { apis: [] } };
+        assert.deepEqual(readSettings(emptyBag).apis, []);
+
+        const dupBag = {
+            decision: {
+                apis: [
+                    { id: 'dup', name: 'One', apiKey: 'leak' },
+                    { id: 'dup', name: 'Two', enabled: false },
+                ],
+            },
+        };
+        const normalized = readSettings(dupBag);
+        assert.equal(normalized.apis[0].id, 'dup');
+        assert.equal(normalized.apis[1].id, 'dup_2');
+        assert.equal(Object.hasOwn(normalized.apis[0], 'apiKey'), false);
+        assert.equal(getEnabledApiEntries(normalized).length, 1);
+    });
 });
 
-describe('applyUiSetting, resolveThresholds, and strict parsers', () => {
-    it('coerces UI fields, syncs format auth mode, and rejects unknown fields', () => {
-        const settings = { ...DEFAULT_SETTINGS };
+describe('applyUiSetting, applyApiUiSetting, resolveThresholds, and strict parsers', () => {
+    it('coerces top-level and per-API UI fields, syncs format auth mode, and rejects unknown fields', () => {
+        const settings = { ...DEFAULT_SETTINGS, apis: [createApiEntry({ id: 'a1' })] };
+        const apiEntry = settings.apis[0];
 
         assert.equal(applyUiSetting(settings, 'worldInfoEnabled', 0), false);
-        assert.equal(applyUiSetting(settings, 'apiFormat', 'jev'), 'jev');
-        assert.equal(settings.authMode, 'bearer');
-        assert.equal(applyUiSetting(settings, 'apiFormat', 'unknown'), 'gemini');
-        assert.equal(settings.authMode, 'x-goog-api-key');
-        assert.equal(applyUiSetting(settings, 'apiEndpoint', '  https://example.test  '), 'https://example.test');
-        assert.equal(applyUiSetting(settings, 'model', '  custom-model  '), 'custom-model');
-        assert.equal(applyUiSetting(settings, 'authMode', 'bearer'), 'bearer');
-        assert.equal(applyUiSetting(settings, 'authMode', 'invalid'), 'x-goog-api-key');
+        assert.equal(applyApiUiSetting(apiEntry, 'name', '  Backup API  '), 'Backup API');
+        assert.equal(applyApiUiSetting(apiEntry, 'enabled', 0), false);
+        assert.equal(applyApiUiSetting(apiEntry, 'apiFormat', 'jev'), 'jev');
+        assert.equal(apiEntry.authMode, 'bearer');
+        assert.equal(applyApiUiSetting(apiEntry, 'apiFormat', 'unknown'), 'gemini');
+        assert.equal(apiEntry.authMode, 'x-goog-api-key');
+        assert.equal(applyApiUiSetting(apiEntry, 'apiEndpoint', '  https://example.test  '), 'https://example.test');
+        assert.equal(applyApiUiSetting(apiEntry, 'model', '  custom-model  '), 'custom-model');
+        assert.equal(applyApiUiSetting(apiEntry, 'authMode', 'bearer'), 'bearer');
+        assert.equal(applyApiUiSetting(apiEntry, 'authMode', 'invalid'), 'x-goog-api-key');
 
-        assert.equal(applyUiSetting(settings, 'maxContextLength', ''), null);
-        assert.equal(applyUiSetting(settings, 'maxContextLength', '500'), getSettingBounds('maxContextLength').min);
-        assert.equal(applyUiSetting(settings, 'maxContextLength', 9999999), getSettingBounds('maxContextLength').max);
-        assert.equal(applyUiSetting(settings, 'maxContextLength', '40000.9'), 40000);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxContextLength', ''), null);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxContextLength', '500'), getSettingBounds('maxContextLength').min);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxContextLength', 9999999), getSettingBounds('maxContextLength').max);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxContextLength', '40000.9'), 40000);
 
-        assert.equal(applyUiSetting(settings, 'questionContextReserve', ''), null);
-        assert.equal(applyUiSetting(settings, 'questionContextReserve', '10'), getSettingBounds('questionContextReserve').min);
-        assert.equal(applyUiSetting(settings, 'questionContextReserve', 9999999), getSettingBounds('questionContextReserve').max);
-        assert.equal(applyUiSetting(settings, 'questionContextReserve', '8192.8'), 8192);
+        assert.equal(applyApiUiSetting(apiEntry, 'questionContextReserve', ''), null);
+        assert.equal(applyApiUiSetting(apiEntry, 'questionContextReserve', '10'), getSettingBounds('questionContextReserve').min);
+        assert.equal(applyApiUiSetting(apiEntry, 'questionContextReserve', 9999999), getSettingBounds('questionContextReserve').max);
+        assert.equal(applyApiUiSetting(apiEntry, 'questionContextReserve', '8192.8'), 8192);
 
-        assert.equal(applyUiSetting(settings, 'maxQuestionsPerRequest', ''), null);
-        assert.equal(applyUiSetting(settings, 'maxQuestionsPerRequest', '0'), getSettingBounds('maxQuestionsPerRequest').min);
-        assert.equal(applyUiSetting(settings, 'maxQuestionsPerRequest', 50000), getSettingBounds('maxQuestionsPerRequest').max);
-        assert.equal(applyUiSetting(settings, 'maxQuestionsPerRequest', '120.7'), 120);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxQuestionsPerRequest', ''), null);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxQuestionsPerRequest', '0'), getSettingBounds('maxQuestionsPerRequest').min);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxQuestionsPerRequest', 50000), getSettingBounds('maxQuestionsPerRequest').max);
+        assert.equal(applyApiUiSetting(apiEntry, 'maxQuestionsPerRequest', '120.7'), 120);
 
         assert.equal(applyUiSetting(settings, 'activationThreshold', ''), 0.5);
         assert.equal(applyUiSetting(settings, 'activationThreshold', 'abc'), 0.5);
@@ -214,7 +281,11 @@ describe('applyUiSetting, resolveThresholds, and strict parsers', () => {
         assert.equal(applyUiSetting(settings, 'debug', 1), true);
         assert.equal(applyUiSetting(settings, 'debug', 0), false);
 
+        assert.throws(() => applyUiSetting(settings, 'apiFormat', 'jev'), RangeError);
+        assert.throws(() => applyUiSetting(settings, 'apis', []), RangeError);
         assert.throws(() => applyUiSetting(settings, 'apiKey', 'secret'), RangeError);
+        assert.throws(() => applyApiUiSetting(apiEntry, 'apiKey', 'secret'), RangeError);
+        assert.equal(normalizeApiEntry({ apiKey: 'secret', name: ' x ' }).name, 'x');
     });
 
     it('clamps evaluation thresholds via resolveThresholds with safe fallbacks', () => {

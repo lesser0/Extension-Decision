@@ -11,11 +11,12 @@ Semantic World Info activation for SillyTavern powered by Decisions APIs (`noul`
 ## Features
 
 - **Native fallback**: Automatically restores original keywords and deferred vector activations if a decision request fails, falling back to SillyTavern's native activation flow.
-- **Marked keyword overrides**: Wrap decision-specific activation conditions in single ASCII `~...~` or full-width `～...～` (mixable; double tildes such as `~~...~~` are excluded) alongside native keywords. When present, only the unwrapped marked texts are sent to the decision API while other keywords are excluded; if primary keys contain marked entries, unmarked secondary filter keys are also omitted unless marked. All original keys remain intact for native keywords fallback.
+- **Marked keyword overrides**: Wrap decision-specific activation conditions in `~...~` (double tildes such as `~~...~~` are excluded) alongside native keywords. When present, only the unwrapped marked texts are sent to the decision API while other keywords are excluded; if primary keys contain marked entries, unmarked secondary filter keys are also omitted unless marked. All original keys remain intact for native keywords fallback.
 - **Full native World Info compatibility**: Preserves constant and disabled entries, trigger-type filters, character filters, decorators (`@@activate` / `@@dont_activate`), timed effects (`delay` / `sticky` / `cooldown`), selective logic hints, recursive scanning and delayed recursion, inclusion groups, probability, and token budget control.
 - **Side-effect-free macro evaluation**: Compatible with both the experimental and legacy macro engines; intercepts state-mutating macros (such as `setvar`, `addvar`, and `incvar`) before evaluation so chat variables are never polluted.
 - **Context budget control and sequential slicing**: Splits batches automatically by context token budget and max questions per batch. Oversized contexts are evaluated sequentially across complete messages and injected entries from newest to oldest, pruning already-activated entries and falling back natively if any slice returns an error (such as an HTTP 429 TPM rate limit).
-- **Automatic multi-key rotation**: When multiple API keys are configured for the same endpoint host in SillyTavern's Key Manager, keys rotate sequentially in round-robin order; manually switching the active key resets the rotation cursor.
+- **Ordered multi-API failover with per-API repacking**: Configure multiple APIs in priority order inside **Connection**. When an API fails mid-batch or mid-slice, only unfinished questions and remaining context slices fail over to the next enabled API, repacked against that API's own context and batch limits without losing full question text.
+- **Automatic multi-key rotation and retry**: When multiple API keys are configured for the same endpoint host in SillyTavern's Key Manager, keys rotate sequentially in round-robin order and serialize requests per host. On retryable errors (`401`, `402`, `403`, `408`, `429`, `5xx`, network/rotate errors), remaining untried keys for that API are tried before failing over to the next API; non-key `4xx` errors (such as `400`/`404`) fail over immediately. Manually switching the active key resets the rotation cursor.
 - **Unified public API**: Exposes `/decision-*` slash commands and the `window.Decision` JavaScript API supporting `noul` (yes/no probability), `choice` (single choice), and `score` (ordered rubric rating).
 - **Native security**: No Server Plugin is required. API keys are stored server-side through SillyTavern 1.20.0 `providerRequests` and remain invisible to the extension.
 - **Multilingual UI**: Includes English and Simplified Chinese interfaces.
@@ -46,21 +47,27 @@ Install through SillyTavern's built-in extension manager:
 ## Quick Start
 
 1. Open **Extensions > Decision** and expand **Connection**.
-2. Choose an **API Format** (defaults to `Gemini Decisions`). Optionally fill in **API Endpoint (optional)** and **Model (optional)** to use a custom endpoint or model.
-3. Click **Manage API Key** and save one or more API keys for the active endpoint host in SillyTavern's Key Manager.
-4. Click **Test Connection** and confirm that `noul` and `confidence` values are returned.
-5. Keep **Enable for World Info** checked to use semantic activation in place of native World Info matching.
+2. Click **Add API** (or click the edit button on the default entry) to open the connection editor popup.
+3. Choose an **API Format** (defaults to `Gemini Decisions`). Optionally fill in **Name (optional)**, **API Endpoint (optional)**, and **Model (optional)**.
+4. Click **Manage API Key** and save one or more API keys for the active endpoint host in SillyTavern's Key Manager.
+5. Click **Test Connection** to verify this entry (does not fail over to other APIs), then click **Save**.
+6. Keep **Enable for World Info** checked to use semantic activation in place of native World Info matching.
 
 ## Settings
 
 ### Connection (collapsed by default)
 
+Add, drag to reorder, toggle, edit (in an overlay popup), or delete API entries. Entries are tried in order from top to bottom; existing single-API settings migrate automatically into the first entry.
+
+Each API entry supports:
+
 | Setting | Default | Description |
 | --- | --- | --- |
+| Name (optional) | Empty | Display label in the API list |
 | API Format | `Gemini Decisions` | `Gemini Decisions`, `Jev / System One`, or `OpenAI Decisions` |
 | API Endpoint (optional) | Format default | Accepts `http://` or `https://` URLs only; embedded credentials are not allowed |
 | Auth Method | Synced to format | `x-goog-api-key` or `Authorization: Bearer` |
-| API Key | Not configured | Stored server-side via SillyTavern `providerRequests`; multiple keys rotate automatically |
+| API Key | Not configured | Stored server-side via SillyTavern `providerRequests`; multiple keys rotate and retry automatically |
 | Model (optional) | Format default | Leave empty to use the selected format's default model |
 | Max Context Length (optional) | Format default | Per-request token budget including context and questions (`1024–2000000`) |
 | Question Context Reserve (optional) | Format default | Maximum tokens reserved for question definitions (`64–2000000`) |
@@ -83,8 +90,8 @@ Install through SillyTavern's built-in extension manager:
 | Confidence Threshold (optional) | `0.2` | Minimum `confidence` required when provided by the API; leave empty to disable filtering |
 | Scan Depth (optional) | Empty | Overrides both global and per-entry World Info scan depths; leave empty to follow World Info settings |
 | Max Recursion Depth (optional) | `2` | Follows the global **Recursive Scan** toggle. `0` = no limit; leave empty to follow global World Info recursion settings. A warning banner appears if global **Max Recursion Steps** is lower than this limit |
-| Show error notifications | On | Shows error notifications via toast (Test Connection always shows errors) |
-| Debug logging | Off | Logs requests, responses, bucketing, and fallback details to the browser console without exposing plaintext keys |
+| Show error notifications | On | Shows brief error notifications via toast (Test Connection always shows results) |
+| Debug logging | Off | Logs requests, responses, bucketing, and fallback details to the browser console without exposing plaintext keys, and shows warning/success toasts |
 
 ## Testing Status
 
@@ -109,9 +116,6 @@ Install through SillyTavern's built-in extension manager:
 | `/decision-confidence [0–1\|none\|clear\|null]` | Gets, sets, or clears the confidence threshold |
 | `/decision-scan-depth [0–1000\|none\|clear\|null]` | Gets, sets, or clears the scan depth override |
 | `/decision-wi-max-recursion [0–100\|none\|clear\|null]` | Gets, sets, or clears the max recursion depth override (`0` = no limit) |
-| `/decision-max-context [1024–2000000\|none\|clear\|null]` | Gets, sets, or clears the max context length override |
-| `/decision-question-reserve [64–2000000\|none\|clear\|null]` | Gets, sets, or clears the question context reserve override |
-| `/decision-max-questions [1–10000\|none\|clear\|null]` | Gets, sets, or clears the max questions per batch override |
 | `/decision-decide [args] <question text or JSON>` | Runs a single decision evaluation; per-call overrides do not modify saved settings |
 
 ### `/decision-decide` Arguments
@@ -157,8 +161,10 @@ When enabled, the extension exposes a frozen global object at `window.Decision`:
 
 ## Error Handling and Debugging
 
-- All public entry points (`window.Decision.*`, `/decision-*`, **Test Connection**, and World Info scanning) share deduplicated, source-attributed error reporting (`formatDecisionError` / `createErrorReporter`), ensuring each error is reported once across nested call chains.
-- HTTP errors retain the full untruncated response body; multi-key failures append only the non-secret `keyId`.
+- All public entry points (`window.Decision.*`, `/decision-*`, **Test Connection**, and World Info scanning) emit a single brief toast per call based on its final outcome: `error`, `warning` (succeeded after intermediate errors), or `success`. Clicking an error or warning toast copies the full untruncated non-secret details to the clipboard.
+- Error toasts are controlled by **Show error notifications** (or **Debug logging**); warning and success toasts are shown when **Debug logging** is enabled. **Test Connection** always shows its result.
+- `createNotificationReporter` / `createErrorReporter` deduplicate repeated error objects across nested call chains; HTTP errors retain the full untruncated response body and multi-key failures append only the non-secret `keyId`.
+- Per-round World Info `console.debug` summaries also list the activated entries with their title and opening snippet (truncated when long).
 - Enable **Debug logging** to inspect `[Decision][Debug]` call arguments, request/response payloads, bucketing, and fallback events in the browser console.
 
 ## Unit Tests

@@ -21,8 +21,9 @@ let commandsRegistered = false;
  * @param {(patch: object) => object} api.setDecisionSettings Updates and persists settings
  * @param {(questions: any, options?: object) => Promise<any>} api.decide Executes a decision evaluation
  * @param {((source: string, error: any) => void)|null} [api.onError=null] Optional deduplicated error reporter
+ * @param {((source: string, outcome: { level: 'error'|'warning'|'success', error?: any, errors?: any[], summary?: string }) => void)|null} [api.onOutcome=null] Optional final outcome notifier
  */
-export function registerSlashCommands({ getDecisionSettings, setDecisionSettings, decide, onError = null }) {
+export function registerSlashCommands({ getDecisionSettings, setDecisionSettings, decide, onError = null, onOutcome = null }) {
     if (commandsRegistered) {
         return;
     }
@@ -54,9 +55,9 @@ export function registerSlashCommands({ getDecisionSettings, setDecisionSettings
         formatObjectReturn: (returnType, results) => slashCommandReturnHelper.doReturn(returnType, results, {
             objectToStringFunc: obj => JSON.stringify(obj),
         }),
-        notifyWarning: msg => toastr.warning(msg),
         notifyError: msg => toastr.error(msg),
         onError,
+        onOutcome,
     });
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -114,27 +115,6 @@ export function registerSlashCommands({ getDecisionSettings, setDecisionSettings
             helpString: `<div>${tr('Sets the optional max recursion depth (0–{max}, 0 = no limit), or clears it with none/clear/null. Returns the current value if no value is given.', { max: maxRecursionBounds.max })}</div>`,
             description: tr('integer between 0 and {max}, or none/clear/null', { max: maxRecursionBounds.max }),
             callback: handlers.handleMaxRecursion,
-        },
-        {
-            name: 'decision-max-context',
-            returns: tr('current max context length override, or empty if unset'),
-            helpString: `<div>${tr('Sets the optional max context length ({min}–{max}), or clears it with none/clear/null. Returns the current value if no value is given.', maxContextBounds)}</div>`,
-            description: tr('integer between {min} and {max}, or none/clear/null', maxContextBounds),
-            callback: handlers.handleMaxContext,
-        },
-        {
-            name: 'decision-question-reserve',
-            returns: tr('current question context reserve override, or empty if unset'),
-            helpString: `<div>${tr('Sets the optional question context reserve ({min}–{max}), or clears it with none/clear/null. Returns the current value if no value is given.', questionReserveBounds)}</div>`,
-            description: tr('integer between {min} and {max}, or none/clear/null', questionReserveBounds),
-            callback: handlers.handleQuestionReserve,
-        },
-        {
-            name: 'decision-max-questions',
-            returns: tr('current max questions per batch override, or empty if unset'),
-            helpString: `<div>${tr('Sets the optional max questions per batch ({min}–{max}), or clears it with none/clear/null. Returns the current value if no value is given.', maxQuestionsBounds)}</div>`,
-            description: tr('integer between {min} and {max}, or none/clear/null', maxQuestionsBounds),
-            callback: handlers.handleMaxQuestions,
         },
     ];
 

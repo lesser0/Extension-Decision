@@ -68,7 +68,174 @@ const SAFETY_MARGIN_RATIO = 0.08;
 const QUESTION_FRAMING_TOKENS = 16;
 const TRUNCATION_MARKER = '\n...\n';
 const DEFAULT_CONCURRENCY = 4;
-const REQUEST_ERROR_META_KEYS = ['url', 'status', 'responseBody', 'keyId', 'keyIndex', 'keyCount'];
+// Non-secret fields copied into console.error metadata; keyErrors stays off this allowlist to keep console output compact.
+const REQUEST_ERROR_META_KEYS = ['url', 'status', 'responseBody', 'keyId', 'keyIndex', 'keyCount', 'apiName', 'model', 'attempts'];
+const MAX_BRIEF_ERROR_CHARS = 80;
+
+/**
+ * Extracts a normalized non-secret summary record for an error so intermediate
+ * failures can be safely collected and displayed without exposing secrets.
+ * @param {any} error Thrown value or existing summary record
+ * @param {object|null} [apiConfig=null] Optional API config supplying fallback metadata
+ * @param {{ phase?: string }|null} [extra=null] Optional extra non-secret fields
+ * @returns {{ apiName?: string, model?: string, url?: string, status?: number, errorName?: string, errorCode?: string, keyId?: string, keyIndex?: number, keyCount?: number, phase?: string, message: string }}
+ */
+function summarizeErrorRecord(error, apiConfig = null, extra = null) {
+    const meta = error?.decisionRequest && typeof error.decisionRequest === 'object'
+        ? error.decisionRequest
+        : {};
+    const rawMessage = error instanceof Error
+        ? (error.message || error.name)
+        : String(error ?? 'Unknown error');
+    /** @type {Record<string, any>} */
+    const record = {};
+    const apiName = apiConfig?.name || meta.apiName;
+    const model = apiConfig?.model || meta.model;
+    const url = apiConfig?.endpointUrl || meta.url;
+    const phase = extra?.phase ?? meta.phase;
+    if (apiName) {
+        record.apiName = String(apiName);
+    }
+    if (model) {
+        record.model = String(model);
+    }
+    if (url) {
+        record.url = String(url);
+    }
+    if (typeof meta.status === 'number') {
+        record.status = meta.status;
+    }
+    if (error instanceof Error && error.name && error.name !== 'Error') {
+        record.errorName = String(error.name);
+    }
+    if (error && (typeof error.code === 'string' || typeof error.code === 'number') && String(error.code).trim()) {
+        record.errorCode = String(error.code).trim();
+    }
+    if (typeof meta.keyId === 'string' && meta.keyId) {
+        record.keyId = meta.keyId;
+    }
+    if (typeof meta.keyIndex === 'number') {
+        record.keyIndex = meta.keyIndex;
+    }
+    if (typeof meta.keyCount === 'number') {
+        record.keyCount = meta.keyCount;
+    }
+    if (phase) {
+        record.phase = String(phase);
+    }
+    record.message = rawMessage;
+    return record;
+}
+
+/**
+ * Expands an error (or its attached multi-key `keyErrors`) into non-secret summary records.
+ * Accepts already-summarized plain records, `{ apiConfig, error }` wrappers, or raw errors.
+ * @param {any} error Thrown error, wrapper, or summary record
+ * @param {object|null} [apiConfig=null] Optional API config supplying fallback metadata
+ * @param {string|undefined} [phase=undefined] Optional phase label
+ * @returns {Array<ReturnType<typeof summarizeErrorRecord>>}
+ */
+export function expandErrorRecords(error, apiConfig = null, phase = undefined) {
+    if (error && typeof error === 'object' && !(error instanceof Error) && typeof error.message === 'string' && !error.decisionRequest) {
+        const record = { ...error };
+        if (!record.apiName && apiConfig?.name) {
+            record.apiName = String(apiConfig.name);
+        }
+        if (!record.model && apiConfig?.model) {
+            record.model = String(apiConfig.model);
+        }
+        if (!record.url && apiConfig?.endpointUrl) {
+            record.url = String(apiConfig.endpointUrl);
+        }
+        if (!record.phase && phase) {
+            record.phase = String(phase);
+        }
+        return [record];
+    }
+
+    const sourceError = (error && typeof error === 'object' && !(error instanceof Error) && Object.hasOwn(error, 'error'))
+        ? error.error
+        : error;
+    const sourceApiConfig = apiConfig ?? (error && typeof error === 'object' && !(error instanceof Error) ? error.apiConfig : null);
+    const keyErrors = sourceError?.decisionRequest?.keyErrors;
+    if (Array.isArray(keyErrors) && keyErrors.length > 0) {
+        return keyErrors.map(entry => ({
+            ...entry,
+            ...(entry.apiName ? {} : (sourceApiConfig?.name ? { apiName: String(sourceApiConfig.name) } : {})),
+            ...(entry.model ? {} : (sourceApiConfig?.model ? { model: String(sourceApiConfig.model) } : {})),
+            ...(entry.url ? {} : (sourceApiConfig?.endpointUrl ? { url: String(sourceApiConfig.endpointUrl) } : {})),
+            ...(entry.phase ? {} : (phase ? { phase: String(phase) } : {})),
+        }));
+    }
+    return [summarizeErrorRecord(sourceError, sourceApiConfig, phase ? { phase } : null)];
+}
+
+/**
+ * Formats a concise phase tag for diagnostic sections (e.g. `initial`, `recursion #1`).
+ * @param {string|null|undefined} passPhase Pass-specific phase label
+ * @param {string|null|undefined} phase Fallback phase label
+ * @returns {string}
+ */
+function formatPhaseTag(passPhase, phase) {
+    return String(passPhase || phase || '').trim();
+}
+
+/**
+ * Formats a compact non-secret metadata list for error detail lines.
+ * @param {Record<string, any>|null|undefined} record Metadata source
+ * @param {{ includeApiMeta?: boolean, includeAttemptMeta?: boolean, omitStatusIfInMessage?: boolean }} [options={}] Field group toggles
+ * @returns {string[]}
+ */
+function formatNonSecretMetaParts(record, { includeApiMeta = true, includeAttemptMeta = true, omitStatusIfInMessage = false } = {}) {
+    if (!record || typeof record !== 'object') {
+        return [];
+    }
+    const parts = [];
+    const phaseTag = formatPhaseTag(record.passPhase, record.phase);
+    if (phaseTag) {
+        parts.push(phaseTag);
+    }
+    if (includeApiMeta) {
+        if (record.apiName) {
+            parts.push(String(record.apiName));
+        }
+        if (record.model) {
+            parts.push(String(record.model));
+        }
+        if (record.url) {
+            parts.push(String(record.url));
+        }
+    }
+    if (includeAttemptMeta) {
+        if (typeof record.status === 'number') {
+            const statusAlreadyInMessage = omitStatusIfInMessage
+                && new RegExp(`^HTTP\\s+${record.status}\\b`, 'i').test(String(record.message ?? '').trim());
+            if (!statusAlreadyInMessage) {
+                parts.push(`HTTP ${record.status}`);
+            }
+        }
+        if (typeof record.keyId === 'string' && record.keyId) {
+            const keyPos = (typeof record.keyIndex === 'number' && typeof record.keyCount === 'number')
+                ? ` (${record.keyIndex}/${record.keyCount})`
+                : '';
+            parts.push(`key ID: ${record.keyId}${keyPos}`);
+        }
+    }
+    return parts;
+}
+
+/**
+ * Formats a single summary record as a numbered detail line.
+ * @param {Record<string, any>} record Normalized error summary record
+ * @param {number} index Zero-based index
+ * @param {{ includeApiMeta?: boolean, includeAttemptMeta?: boolean }} [options={}] Metadata options
+ * @returns {string}
+ */
+function formatErrorRecordLine(record, index, options = {}) {
+    const parts = formatNonSecretMetaParts(record, { ...options, omitStatusIfInMessage: true });
+    const metaText = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+    return `[${index + 1}]${metaText} ${record.message}`;
+}
 
 /**
  * Attaches non-secret request context metadata onto an error object so callers can attribute
@@ -121,22 +288,324 @@ export function formatDecisionError(source, error) {
 }
 
 /**
- * Creates a deduplicating error reporter that logs to console and optionally notifies via toast
- * at most once per error object across nested call chains.
- * @param {object} [options={}] Reporter callbacks
- * @param {(message: string) => void} [options.notifyError] Toast notifier
- * @param {(...args: any[]) => void} [options.logError] Console logger
- * @param {() => boolean} [options.shouldNotify] Predicate controlling whether toast notifications are shown
- * @returns {(source: string, error: any, meta?: Record<string, any>|null, options?: { forceNotify?: boolean }) => boolean}
+ * Separates an error record into a normalized error code and a concise single-line message.
+ * @param {Record<string, any>} record Error summary record
+ * @returns {{ code: string, hasExplicitCode: boolean, briefMessage: string }}
  */
-export function createErrorReporter({
-    notifyError = msg => globalThis.toastr?.error?.(msg),
+function extractErrorCodeAndMessage(record) {
+    const rawMessage = String(record?.message ?? 'Unknown error');
+    const firstLine = rawMessage
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .find(Boolean) ?? 'Unknown error';
+    const collapsed = firstLine.replace(/\s+/g, ' ').replace(/[.。]+$/, '');
+
+    let code = 'Error';
+    let hasExplicitCode = false;
+    let briefMessage = collapsed;
+
+    if (typeof record?.status === 'number') {
+        code = `HTTP ${record.status}`;
+        hasExplicitCode = true;
+        briefMessage = collapsed
+            .replace(new RegExp(`^HTTP\\s+${record.status}(?:\\s*[:\\-]\\s*|\\s+|$)`, 'i'), '')
+            .trim();
+    } else if (record?.errorCode) {
+        code = String(record.errorCode).trim();
+        hasExplicitCode = true;
+    } else {
+        const httpPrefixMatch = /^HTTP\s+(\d{3})(?:\s*[:\-]\s*(.*))?$/i.exec(collapsed);
+        const httpParenMatch = !httpPrefixMatch ? /\(HTTP\s+(\d{3})\)/i.exec(collapsed) : null;
+        if (httpPrefixMatch) {
+            code = `HTTP ${httpPrefixMatch[1]}`;
+            hasExplicitCode = true;
+            briefMessage = (httpPrefixMatch[2] ?? '').trim();
+        } else if (httpParenMatch) {
+            code = `HTTP ${httpParenMatch[1]}`;
+            hasExplicitCode = true;
+        } else if (record?.errorName && record.errorName !== 'Error') {
+            code = String(record.errorName);
+            hasExplicitCode = true;
+            const escapedName = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            briefMessage = collapsed.replace(new RegExp(`^${escapedName}\\s*:\\s*`), '').trim();
+        }
+    }
+
+    if (briefMessage.length > MAX_BRIEF_ERROR_CHARS) {
+        briefMessage = `${briefMessage.slice(0, MAX_BRIEF_ERROR_CHARS)}...`;
+    }
+
+    return { code, hasExplicitCode, briefMessage };
+}
+
+/**
+ * Collects leaf error records in chronological order (earlier errors before the final error).
+ * @param {any} error Optional final error object
+ * @param {Array<any>} [errors=[]] Optional intermediate or recovered errors
+ * @returns {Array<Record<string, any>>}
+ */
+function collectBriefErrorRecords(error, errors = []) {
+    const records = [];
+    if (Array.isArray(errors) && errors.length > 0) {
+        records.push(...errors.flatMap(entry => expandErrorRecords(entry)));
+    }
+    if (error !== null && error !== undefined) {
+        const attempts = error?.decisionRequest?.attempts;
+        if (Array.isArray(attempts) && attempts.length > 0) {
+            for (const attempt of attempts) {
+                if (Array.isArray(attempt?.keyErrors) && attempt.keyErrors.length > 1) {
+                    records.push(...attempt.keyErrors);
+                } else {
+                    records.push(attempt);
+                }
+            }
+        } else {
+            records.push(...expandErrorRecords(error));
+        }
+    }
+    return records;
+}
+
+/**
+ * Produces a brief single-line reason suitable for toast notifications.
+ * Shows both error code and brief message when there is a single error kind;
+ * enumerates all unique error codes when multiple distinct errors occurred.
+ * @param {any} error Final error object (or `null` for warning-only outcomes)
+ * @param {Array<any>} [errors=[]] Additional intermediate or recovered errors
+ * @returns {string}
+ */
+export function formatDecisionBriefError(error, errors = []) {
+    const parsed = collectBriefErrorRecords(error, errors).map(extractErrorCodeAndMessage);
+    if (parsed.length === 0) {
+        return 'Unknown error';
+    }
+    const signatures = new Set(parsed.map(item => `${item.code}\0${item.briefMessage}`));
+    if (signatures.size === 1) {
+        const only = parsed[0];
+        if (!only.hasExplicitCode) {
+            return only.briefMessage;
+        }
+        return only.briefMessage ? `${only.code}: ${only.briefMessage}` : only.code;
+    }
+    return [...new Set(parsed.map(item => item.code))].join(', ');
+}
+
+/**
+ * Formats full untruncated non-secret error details for click-to-copy inspection.
+ * @param {string} source Human-readable or API source label
+ * @param {object} [options={}] Detail formatting options
+ * @param {'error'|'warning'} [options.level='error'] Outcome level
+ * @param {any} [options.error=null] Final error object (for `level === 'error'`)
+ * @param {Array<any>} [options.errors=[]] Intermediate or recovered errors
+ * @param {Record<string, any>|null} [options.meta=null] Optional extra non-secret context metadata
+ * @param {string|null} [options.passPhase=null] Optional pass-specific phase label (e.g. `recursion #1`)
+ * @returns {string}
+ */
+export function formatDecisionErrorDetails(source, { level = 'error', error = null, errors = [], meta = null, passPhase = null } = {}) {
+    const normalizedErrors = Array.isArray(errors)
+        ? errors.flatMap(entry => expandErrorRecords(entry))
+        : [];
+
+    if (level === 'warning') {
+        const lines = [
+            tr('Decision ({source}) succeeded with {count} error(s):', {
+                source,
+                count: normalizedErrors.length,
+            }),
+        ];
+        normalizedErrors.forEach((record, index) => {
+            lines.push(formatErrorRecordLine(record, index));
+        });
+        return lines.join('\n');
+    }
+
+    const requestMeta = error?.decisionRequest && typeof error.decisionRequest === 'object'
+        ? error.decisionRequest
+        : null;
+    const attempts = requestMeta?.attempts;
+    const hasMultiApiAttempts = Array.isArray(attempts) && attempts.length > 0;
+    const hasMultiKeyErrors = !hasMultiApiAttempts
+        && Array.isArray(requestMeta?.keyErrors)
+        && requestMeta.keyErrors.length > 1;
+    const hasEarlierErrors = normalizedErrors.length > 0;
+
+    const lines = [];
+    if (hasMultiApiAttempts) {
+        lines.push(tr('Decision ({source}) failed: {error}', {
+            source,
+            error: tr('All {count} APIs failed', { count: attempts.length }),
+        }));
+    } else if (hasMultiKeyErrors) {
+        lines.push(tr('Decision ({source}) failed: {error}', {
+            source,
+            error: tr('All API keys for this endpoint failed.'),
+        }));
+    } else if (hasEarlierErrors) {
+        lines.push(tr('Decision ({source}) failed: {error}', {
+            source,
+            error: formatDecisionBriefError(error, normalizedErrors),
+        }));
+    } else {
+        lines.push(formatDecisionError(source, error));
+    }
+
+    const renderAttemptsBlock = () => {
+        attempts.forEach((attempt, index) => {
+            if (Array.isArray(attempt?.keyErrors) && attempt.keyErrors.length > 1) {
+                const apiParts = formatNonSecretMetaParts(attempt, { includeApiMeta: true, includeAttemptMeta: false });
+                lines.push(apiParts.length > 0 ? `[${index + 1}] (${apiParts.join(', ')})` : `[${index + 1}]`);
+                attempt.keyErrors.forEach((keyErr, keyIdx) => {
+                    lines.push(`  - ${formatErrorRecordLine(keyErr, keyIdx, { includeApiMeta: false, includeAttemptMeta: true })}`);
+                });
+            } else {
+                lines.push(formatErrorRecordLine(attempt, index));
+            }
+        });
+    };
+
+    if (hasEarlierErrors) {
+        lines.push('Earlier errors:');
+        normalizedErrors.forEach((record, index) => {
+            lines.push(formatErrorRecordLine(record, index));
+        });
+
+        const finalTag = formatPhaseTag(passPhase, meta?.phase);
+        lines.push(finalTag ? `Final failure (${finalTag}):` : 'Final failure:');
+
+        if (hasMultiApiAttempts) {
+            renderAttemptsBlock();
+        } else if (hasMultiKeyErrors) {
+            const apiParts = formatNonSecretMetaParts(requestMeta, { includeApiMeta: true, includeAttemptMeta: false });
+            if (apiParts.length > 0) {
+                lines.push(`Context: ${apiParts.join(', ')}`);
+            }
+            requestMeta.keyErrors.forEach((keyErr, index) => {
+                lines.push(formatErrorRecordLine(keyErr, index, { includeApiMeta: false, includeAttemptMeta: true }));
+            });
+        } else {
+            lines.push(formatErrorRecordLine(summarizeErrorRecord(error), 0));
+        }
+    } else {
+        const contextSource = {
+            ...(requestMeta ?? {}),
+            ...(meta && typeof meta === 'object' ? meta : {}),
+            ...(passPhase ? { passPhase } : {}),
+            message: error instanceof Error ? (error.message || error.name) : String(error ?? ''),
+        };
+        const contextParts = formatNonSecretMetaParts(
+            contextSource,
+            hasMultiKeyErrors
+                ? { includeApiMeta: true, includeAttemptMeta: false, omitStatusIfInMessage: true }
+                : { omitStatusIfInMessage: true },
+        );
+        if (contextParts.length > 0) {
+            lines.push(`Context: ${contextParts.join(', ')}`);
+        }
+
+        if (hasMultiApiAttempts) {
+            lines.push('API attempts:');
+            renderAttemptsBlock();
+        } else if (hasMultiKeyErrors) {
+            lines.push('Key attempts:');
+            requestMeta.keyErrors.forEach((keyErr, index) => {
+                lines.push(formatErrorRecordLine(keyErr, index, { includeApiMeta: false, includeAttemptMeta: true }));
+            });
+        }
+    }
+
+    if (error instanceof Error && error.stack && !requestMeta) {
+        lines.push(`Stack:\n${error.stack}`);
+    }
+
+    return lines.join('\n');
+}
+
+/**
+ * Formats a brief user-facing toast message and optional full copyable details.
+ * @param {string} source Human-readable or API source label
+ * @param {object} [options={}] Outcome options
+ * @param {'error'|'warning'|'success'} [options.level='error'] Final outcome level
+ * @param {any} [options.error=null] Final error object
+ * @param {Array<any>} [options.errors=[]] Intermediate or recovered errors
+ * @param {string} [options.summary=''] Optional brief summary suffix
+ * @param {Record<string, any>|null} [options.meta=null] Optional extra non-secret context metadata
+ * @param {string|null} [options.passPhase=null] Optional pass-specific phase label
+ * @returns {{ level: 'error'|'warning'|'success', message: string, details: string|null }}
+ */
+export function formatDecisionToast(source, { level = 'error', error = null, errors = [], summary = '', meta = null, passPhase = null } = {}) {
+    if (level === 'warning') {
+        const normalizedErrors = Array.isArray(errors)
+            ? errors.flatMap(entry => expandErrorRecords(entry))
+            : [];
+        const reason = formatDecisionBriefError(null, normalizedErrors);
+        const message = summary
+            ? tr('Decision ({source}) succeeded with {count} error(s): {reason} ({summary}). Click to copy details.', {
+                source,
+                count: normalizedErrors.length,
+                reason,
+                summary,
+            })
+            : tr('Decision ({source}) succeeded with {count} error(s): {reason}. Click to copy details.', {
+                source,
+                count: normalizedErrors.length,
+                reason,
+            });
+        return {
+            level: 'warning',
+            message,
+            details: formatDecisionErrorDetails(source, { level: 'warning', errors: normalizedErrors, meta, passPhase }),
+        };
+    }
+
+    if (level === 'success') {
+        const message = summary
+            ? tr('Decision ({source}) succeeded ({summary}).', { source, summary })
+            : tr('Decision ({source}) succeeded.', { source });
+        return {
+            level: 'success',
+            message,
+            details: null,
+        };
+    }
+
+    const reason = formatDecisionBriefError(error, errors);
+    return {
+        level: 'error',
+        message: tr('Decision ({source}) failed: {reason}. Click to copy details.', { source, reason }),
+        details: formatDecisionErrorDetails(source, { level: 'error', error, errors, meta, passPhase }),
+    };
+}
+
+/**
+ * Creates a unified notification reporter with deduplicated error logging and
+ * level-based toast gating (errors vs. debug warning/success notifications).
+ * @param {object} [options={}] Reporter callbacks
+ * @param {(toast: { level: 'error'|'warning'|'success', message: string, details: string|null }) => void} [options.notifyToast] Toast renderer
+ * @param {(message: string, details?: string|null) => void} [options.notifyError] Fallback error toast callback when notifyToast is omitted
+ * @param {(...args: any[]) => void} [options.logError] Console logger
+ * @param {() => boolean} [options.shouldNotifyError] Predicate controlling error toasts
+ * @param {() => boolean} [options.shouldNotifyDebug] Predicate controlling warning/success toasts
+ * @returns {{ reportError: (source: string, error: any, meta?: Record<string, any>|null, options?: { forceNotify?: boolean, errors?: any[], passPhase?: string|null }) => boolean, reportOutcome: (source: string, outcome: { level: 'error'|'warning'|'success', error?: any, errors?: any[], summary?: string, meta?: Record<string, any>|null }, options?: { forceNotify?: boolean }) => boolean }}
+ */
+export function createNotificationReporter({
+    notifyToast,
+    notifyError,
     logError = (...args) => console.error(...args),
-    shouldNotify = () => true,
+    shouldNotifyError = () => true,
+    shouldNotifyDebug = () => false,
 } = {}) {
     const reportedErrors = new WeakSet();
+    const emitToast = typeof notifyToast === 'function'
+        ? notifyToast
+        : ({ level, message, details }) => {
+            if (level === 'error' && typeof notifyError === 'function') {
+                notifyError(message, details);
+                return;
+            }
+            globalThis.toastr?.[level]?.(message, '', { escapeHtml: true });
+        };
 
-    return function reportError(source, error, meta = null, { forceNotify = false } = {}) {
+    function reportError(source, error, meta = null, { forceNotify = false, errors = [], passPhase = null } = {}) {
         if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
             if (reportedErrors.has(error)) {
                 return false;
@@ -168,11 +637,53 @@ export function createErrorReporter({
         } else {
             logError(prefix, error);
         }
-        if (forceNotify || shouldNotify()) {
-            notifyError(formatDecisionError(source, error));
+        if (forceNotify || shouldNotifyError()) {
+            emitToast(formatDecisionToast(source, { level: 'error', error, errors, meta, passPhase }));
         }
         return true;
-    };
+    }
+
+    function reportOutcome(source, { level, error = null, errors = [], summary = '', meta = null }, { forceNotify = false } = {}) {
+        const allowed = level === 'error'
+            ? (forceNotify || shouldNotifyError())
+            : (forceNotify || shouldNotifyDebug());
+        if (!allowed) {
+            return false;
+        }
+        emitToast(formatDecisionToast(source, { level, error, errors, summary, meta }));
+        return true;
+    }
+
+    return { reportError, reportOutcome };
+}
+
+/**
+ * Creates a deduplicating error reporter that logs to console and optionally notifies via toast
+ * at most once per error object across nested call chains.
+ * @param {object} [options={}] Reporter callbacks
+ * @param {(toast: { level: 'error'|'warning'|'success', message: string, details: string|null }) => void} [options.notifyToast] Toast renderer
+ * @param {(message: string, details?: string|null) => void} [options.notifyError] Toast notifier
+ * @param {(...args: any[]) => void} [options.logError] Console logger
+ * @param {() => boolean} [options.shouldNotify] Predicate controlling whether toast notifications are shown
+ * @param {() => boolean} [options.shouldNotifyDebug] Predicate controlling warning/success toast notifications
+ * @returns {((source: string, error: any, meta?: Record<string, any>|null, options?: { forceNotify?: boolean, errors?: any[] }) => boolean) & { reportOutcome: Function }}
+ */
+export function createErrorReporter({
+    notifyToast,
+    notifyError,
+    logError = (...args) => console.error(...args),
+    shouldNotify = () => true,
+    shouldNotifyDebug = () => false,
+} = {}) {
+    const { reportError, reportOutcome } = createNotificationReporter({
+        notifyToast,
+        notifyError,
+        logError,
+        shouldNotifyError: shouldNotify,
+        shouldNotifyDebug,
+    });
+    reportError.reportOutcome = reportOutcome;
+    return reportError;
 }
 
 const lastUsedKeyIdByHost = new Map();
@@ -209,6 +720,86 @@ function selectNextKey(host, keys) {
     const activeIndex = keys.findIndex(k => k.active === true);
     const index = activeIndex !== -1 ? activeIndex : 0;
     return { key: keys[index], index };
+}
+
+function selectNextUntriedKey(host, keys, attemptedKeyIds, failedKeyIds) {
+    const startIndex = selectNextKey(host, keys).index;
+    for (let offset = 0; offset < keys.length; offset++) {
+        const index = (startIndex + offset) % keys.length;
+        const key = keys[index];
+        if (!attemptedKeyIds.has(key.id) && !failedKeyIds?.has(key.id)) {
+            return { key, index };
+        }
+    }
+    return null;
+}
+
+function shouldRetryWithAnotherKey(error) {
+    if (error instanceof RangeError) {
+        return false;
+    }
+    const status = error?.decisionRequest?.status;
+    if (typeof status === 'number') {
+        if (status >= 400 && status < 500) {
+            return status === 401 || status === 402 || status === 403 || status === 408 || status === 429;
+        }
+        return status >= 500;
+    }
+    return true;
+}
+
+/**
+ * Builds an aggregated non-secret error when every configured API failed to finish an evaluation.
+ * Preserves the original error object directly when only a single API was attempted.
+ * @param {Array<{ apiConfig: object, error: any }>} apiErrors Ordered list of per-API failures
+ * @returns {Error}
+ */
+export function buildAllApisFailedError(apiErrors) {
+    if (!Array.isArray(apiErrors) || apiErrors.length === 0) {
+        return new Error(tr('No enabled API configuration.'));
+    }
+    if (apiErrors.length === 1) {
+        return apiErrors[0].error instanceof Error
+            ? apiErrors[0].error
+            : new Error(String(apiErrors[0].error ?? 'Unknown error'));
+    }
+
+    const attempts = apiErrors.map(({ apiConfig, error }) => {
+        const meta = error?.decisionRequest && typeof error.decisionRequest === 'object'
+            ? error.decisionRequest
+            : {};
+        const rawMessage = error instanceof Error
+            ? (error.message || error.name)
+            : String(error ?? 'Unknown error');
+        return {
+            apiName: apiConfig?.name || undefined,
+            model: apiConfig?.model || meta.model || undefined,
+            url: apiConfig?.endpointUrl || meta.url || undefined,
+            status: typeof meta.status === 'number' ? meta.status : undefined,
+            ...(error instanceof Error && error.name && error.name !== 'Error' ? { errorName: error.name } : {}),
+            ...(error && (typeof error.code === 'string' || typeof error.code === 'number') && String(error.code).trim()
+                ? { errorCode: String(error.code).trim() }
+                : {}),
+            keyId: typeof meta.keyId === 'string' ? meta.keyId : undefined,
+            ...(Array.isArray(meta.keyErrors) && meta.keyErrors.length > 1 ? { keyErrors: meta.keyErrors } : {}),
+            message: rawMessage,
+        };
+    });
+
+    const details = attempts.map((attempt, index) => {
+        const label = attempt.apiName || attempt.model || attempt.url || `#${index + 1}`;
+        const msg = attempt.keyId
+            ? tr('{error} (key ID: {keyId})', { error: attempt.message, keyId: attempt.keyId })
+            : attempt.message;
+        return `[${index + 1}] ${label}: ${msg}`;
+    }).join('; ');
+
+    const err = new Error(tr('All configured APIs failed ({count}): {details}', {
+        count: attempts.length,
+        details,
+    }));
+    err.decisionRequest = { attempts };
+    return err;
 }
 
 function createAbortError(signal) {
@@ -811,11 +1402,11 @@ function validateEndpointUrl(rawUrl) {
 }
 
 /**
- * Resolves effective endpoint URL, model, format, auth mode, and context/batch limits from extension settings.
- * @param {object} [settings={}] Extension settings object
- * @returns {{ apiFormat: string, endpointUrl: string, host: string, isEndpointEmpty: boolean, isEndpointValid: boolean, model: string, authMode: string, maxContextLength: number, maxPerQuestionContext: number, maxQuestionsPerRequest: number, questionContextReserve: number, isQuestionContextReserveCustom: boolean }}
+ * Resolves effective endpoint URL, model, format, auth mode, identity metadata, and limits from an API config.
+ * @param {object} [settings={}] API entry or legacy settings object
+ * @returns {{ id: string, name: string, enabled: boolean, apiFormat: string, endpointUrl: string, host: string, isEndpointEmpty: boolean, isEndpointValid: boolean, model: string, authMode: string, maxContextLength: number, maxPerQuestionContext: number, maxQuestionsPerRequest: number, questionContextReserve: number, isQuestionContextReserveCustom: boolean }}
  */
-export function resolveApiConfig({ apiFormat, apiEndpoint, model, authMode, maxContextLength, maxQuestionsPerRequest, questionContextReserve } = {}) {
+export function resolveApiConfig({ id, name, enabled, apiFormat, apiEndpoint, model, authMode, maxContextLength, maxQuestionsPerRequest, questionContextReserve } = {}) {
     const format = Object.values(API_FORMATS).includes(apiFormat)
         ? apiFormat
         : API_FORMATS.GEMINI;
@@ -832,6 +1423,9 @@ export function resolveApiConfig({ apiFormat, apiEndpoint, model, authMode, maxC
     const limits = resolveFormatLimits(defaults, maxContextLength, maxQuestionsPerRequest, questionContextReserve);
 
     return {
+        id: String(id ?? ''),
+        name: String(name ?? '').trim(),
+        enabled: enabled !== false,
         apiFormat: format,
         endpointUrl: validated.url,
         host: validated.host,
@@ -841,6 +1435,34 @@ export function resolveApiConfig({ apiFormat, apiEndpoint, model, authMode, maxC
         authMode: resolvedAuthMode,
         ...limits,
     };
+}
+
+/**
+ * Resolves an ordered list of API configs from a settings object (`{ apis }`),
+ * an array of API entries, or a single API config/settings object.
+ * @param {object | Array<object>} configOrSettingsOrList Input API list, settings, or single config
+ * @param {{ enabledOnly?: boolean }} [options={}] Resolution options
+ * @returns {Array<ReturnType<typeof resolveApiConfig>>}
+ */
+export function resolveApiConfigs(configOrSettingsOrList, { enabledOnly = true } = {}) {
+    const toResolved = (entry) => (
+        entry && typeof entry === 'object' && entry.isEndpointValid !== undefined
+            ? entry
+            : resolveApiConfig(entry)
+    );
+
+    let list;
+    if (Array.isArray(configOrSettingsOrList)) {
+        list = configOrSettingsOrList.map(toResolved);
+    } else if (configOrSettingsOrList && typeof configOrSettingsOrList === 'object' && Array.isArray(configOrSettingsOrList.apis)) {
+        list = configOrSettingsOrList.apis.map(toResolved);
+    } else if (configOrSettingsOrList && typeof configOrSettingsOrList === 'object') {
+        list = [toResolved(configOrSettingsOrList)];
+    } else {
+        list = [resolveApiConfig({})];
+    }
+
+    return enabledOnly ? list.filter(cfg => cfg.enabled !== false) : list;
 }
 
 /**
@@ -1212,7 +1834,7 @@ function resolveTransport(injectedTransport) {
 /**
  * Executes a single chunk request through the transport adapter.
  * When multiple keys are configured for the endpoint host, serializes key rotation and sending
- * per host so concurrent calls never overwrite the server's active key before it is read.
+ * per host and retries untried keys on retryable errors before giving up on the current API.
  * @param {object} params Chunk parameters
  * @param {{ send: Function, hasKey: Function, listKeys?: Function, rotateKey?: Function }} params.transport Transport adapter
  * @param {ReturnType<typeof resolveApiConfig>} params.config Resolved API configuration
@@ -1220,15 +1842,23 @@ function resolveTransport(injectedTransport) {
  * @param {Array<{ id: string, type: 'noul'|'choice'|'score', instructions: string, criteria?: any }>} params.items Chunk items
  * @param {AbortSignal} params.signal Abort signal for fail-fast cancellation
  * @param {boolean} [params.debug=false] Whether to log full request and response payloads to console
- * @returns {Promise<{ answersMap: ReturnType<typeof parseDecisionAnswers>, usage: any }>}
+ * @param {object|null} [params.debugMeta=null] Optional per-chunk debug metadata
+ * @param {Set<string>|null} [params.failedKeyIds=null] Optional per-evaluation set of keys that already failed for this host
+ * @returns {Promise<{ answersMap: ReturnType<typeof parseDecisionAnswers>, usage: any, keyErrors: Array<object> }>}
  */
-async function sendChunk({ transport, config, input, items, signal, debug = false, debugMeta = null }) {
+async function sendChunk({ transport, config, input, items, signal, debug = false, debugMeta = null, failedKeyIds = null }) {
     const requestBody = buildDecisionRequestBody({
         apiFormat: config.apiFormat,
         model: config.model,
         input,
         items,
     });
+
+    const baseErrorMeta = {
+        url: config.endpointUrl,
+        apiName: config.name || undefined,
+        model: config.model,
+    };
 
     async function executeSend(extraDebugMeta) {
         if (debug) {
@@ -1238,6 +1868,7 @@ async function sendChunk({ transport, config, input, items, signal, debug = fals
                 apiFormat: config.apiFormat,
                 authMode: config.authMode,
                 model: config.model,
+                ...(config.name ? { apiName: config.name } : {}),
                 ...(debugMeta ?? {}),
                 ...(extraDebugMeta ?? {}),
                 body: requestBody,
@@ -1256,7 +1887,7 @@ async function sendChunk({ transport, config, input, items, signal, debug = fals
             });
         } catch (error) {
             if (!signal?.aborted) {
-                throw attachRequestErrorMeta(error, { url: config.endpointUrl });
+                throw attachRequestErrorMeta(error, baseErrorMeta);
             }
             throw error;
         }
@@ -1274,7 +1905,7 @@ async function sendChunk({ transport, config, input, items, signal, debug = fals
             throw attachRequestErrorMeta(
                 new Error(bodyText ? `HTTP ${response.status}: ${bodyText}` : `HTTP ${response.status}`),
                 {
-                    url: config.endpointUrl,
+                    ...baseErrorMeta,
                     status: response.status,
                     responseBody: rawText,
                 },
@@ -1287,7 +1918,7 @@ async function sendChunk({ transport, config, input, items, signal, debug = fals
         } catch (error) {
             if (!signal?.aborted) {
                 throw attachRequestErrorMeta(error, {
-                    url: config.endpointUrl,
+                    ...baseErrorMeta,
                     status: response.status,
                 });
             }
@@ -1308,10 +1939,27 @@ async function sendChunk({ transport, config, input, items, signal, debug = fals
 
     const canRotate = typeof transport.listKeys === 'function' && typeof transport.rotateKey === 'function';
     if (canRotate && normalizeKeyEntries(transport.listKeys(config.endpointUrl)).length > 1) {
-        return withHostRotationLock(config.host, signal, async () => {
-            const keys = normalizeKeyEntries(transport.listKeys(config.endpointUrl));
-            if (keys.length > 1) {
-                const { key: selected, index } = selectNextKey(config.host, keys);
+        const attemptedKeyIds = new Set();
+        const keyErrors = [];
+        let lastError = null;
+
+        while (true) {
+            const attempt = await withHostRotationLock(config.host, signal, async () => {
+                const keys = normalizeKeyEntries(transport.listKeys(config.endpointUrl));
+                if (keys.length <= 1) {
+                    if (attemptedKeyIds.size === 0) {
+                        return { done: true, value: { ...(await executeSend(null)), keyErrors } };
+                    }
+                    return { done: false, exhausted: true };
+                }
+
+                const picked = selectNextUntriedKey(config.host, keys, attemptedKeyIds, failedKeyIds);
+                if (!picked) {
+                    return { done: false, exhausted: true };
+                }
+
+                const { key: selected, index } = picked;
+                attemptedKeyIds.add(selected.id);
                 const keyMeta = {
                     keyIndex: index + 1,
                     keyCount: keys.length,
@@ -1322,43 +1970,102 @@ async function sendChunk({ transport, config, input, items, signal, debug = fals
                         await transport.rotateKey(config.endpointUrl, selected.id, signal);
                     }
                     lastUsedKeyIdByHost.set(config.host, selected.id);
-                    return await executeSend(keyMeta);
+                    return { done: true, value: { ...(await executeSend(keyMeta)), keyErrors } };
                 } catch (error) {
-                    if (!signal?.aborted) {
-                        throw attachRequestErrorMeta(error, {
-                            url: config.endpointUrl,
-                            ...keyMeta,
-                        });
+                    if (signal?.aborted) {
+                        throw error;
                     }
-                    throw error;
+                    const annotated = attachRequestErrorMeta(error, {
+                        ...baseErrorMeta,
+                        ...keyMeta,
+                    });
+                    if (!shouldRetryWithAnotherKey(annotated)) {
+                        if (keyErrors.length > 0) {
+                            annotated.decisionRequest.keyErrors = [...keyErrors, summarizeErrorRecord(annotated)];
+                        }
+                        throw annotated;
+                    }
+                    keyErrors.push(summarizeErrorRecord(annotated));
+                    failedKeyIds?.add(selected.id);
+                    lastError = annotated;
+                    return { done: false, exhausted: false };
                 }
+            });
+
+            if (attempt.done) {
+                return attempt.value;
             }
-            return executeSend(null);
-        });
+            if (attempt.exhausted) {
+                if (lastError && keyErrors.length > 1) {
+                    lastError.decisionRequest.keyErrors = keyErrors;
+                }
+                throw lastError ?? attachRequestErrorMeta(
+                    new Error(tr('All API keys for this endpoint failed.')),
+                    baseErrorMeta,
+                );
+            }
+        }
     }
 
-    return executeSend(null);
+    return { ...(await executeSend(null)), keyErrors: [] };
+}
+
+function isPreNormalizedItem(item) {
+    return Boolean(
+        item
+        && typeof item === 'object'
+        && typeof item.id === 'string'
+        && item.id.length > 0
+        && typeof item.type === 'string'
+        && typeof item.instructions === 'string',
+    );
+}
+
+function normalizeBatches(inputOrBatches, { preserveSourceItems = false } = {}) {
+    const rawBatches = Array.isArray(inputOrBatches)
+        ? inputOrBatches
+        : (inputOrBatches && typeof inputOrBatches === 'object' ? [inputOrBatches] : []);
+
+    const usedIds = new Set();
+    /** @type {Array<{ input: string, items: Array<{ id: string, type: 'noul'|'choice'|'score', instructions: string, criteria: any, meta: any }> }>} */
+    const runnableBatches = [];
+
+    for (const batch of rawBatches) {
+        if (!batch || typeof batch !== 'object') {
+            continue;
+        }
+        let normalizedItems;
+        if (preserveSourceItems && Array.isArray(batch.items) && batch.items.every(isPreNormalizedItem)) {
+            normalizedItems = batch.items;
+        } else if (preserveSourceItems && Array.isArray(batch.questions) && batch.questions.every(isPreNormalizedItem)) {
+            normalizedItems = batch.questions;
+        } else {
+            normalizedItems = normalizeQuestionsInput(batch.questions, usedIds);
+        }
+        const trimmedInput = String(batch.input ?? '').trim();
+        if (trimmedInput && normalizedItems.length > 0) {
+            runnableBatches.push({
+                input: trimmedInput,
+                items: normalizedItems,
+            });
+        }
+    }
+
+    return runnableBatches;
 }
 
 /**
- * Unified Decision Engine evaluation entry point.
- * Accepts either a single `{ input, questions }` batch or an array of batches, performs
- * question normalization, validation, wire-format translation, chunked fail-fast concurrency,
- * and threshold/confidence scoring.
- * @param {{ input: string, questions: any } | Array<{ input: string, questions: any }>} inputOrBatches Single batch or batch list
+ * Evaluates a set of batches against a single resolved API configuration without mutating
+ * source items or inputs. Returns partial progress (`completedItems`, `answersByItem`,
+ * `activatedItems`) alongside `error` when a request fails, enabling callers to fail over
+ * only the unfinished work to another API.
+ * @param {Array<{ input: string, items?: Array<object>, questions?: any }>} inputOrBatches Batches to evaluate
+ * @param {ReturnType<typeof resolveApiConfig> | object} config Single API config or entry
  * @param {object} [options={}] Evaluation options
- * @param {ReturnType<typeof resolveApiConfig> | object} [options.config] Resolved API config or raw settings object
- * @param {number} [options.activationThreshold=0.5] Minimum `noul` probability required for activation (0–1)
- * @param {number|null} [options.confidenceThreshold=null] Optional minimum confidence (0–1)
- * @param {number} [options.concurrency=DEFAULT_CONCURRENCY] Maximum parallel chunk requests
- * @param {AbortSignal} [options.signal] Optional abort signal
- * @param {{ send: Function, hasKey: Function }} [options.transport] Optional HTTP-level transport adapter
- * @param {boolean} [options.debug=false] Whether to log full request and response payloads to console
- * @returns {Promise<{ results: Record<string, any>, items: Array<object>, activatedItems: Array<object>, activatedIds: string[], usage: { requestCount: number, totalInputTokens: number } }>}
+ * @returns {Promise<{ completedItems: Set<object>, answersByItem: Map<object, any>, activatedItems: Array<object>, usage: { requestCount: number, totalInputTokens: number }, error: any|null, errors: Array<object> }>}
  */
-export async function evaluateDecisions(inputOrBatches, options = {}) {
+export async function evaluateDecisionsOnApi(inputOrBatches, config, options = {}) {
     const {
-        config,
         activationThreshold = 0.5,
         confidenceThreshold = null,
         maxContextLength: maxContextOverride,
@@ -1372,37 +2079,18 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
     } = options;
 
     const estimate = typeof customEstimateTokens === 'function' ? customEstimateTokens : estimateTokens;
-
-    const rawBatches = Array.isArray(inputOrBatches)
-        ? inputOrBatches
-        : (inputOrBatches && typeof inputOrBatches === 'object' ? [inputOrBatches] : []);
-
-    const usedIds = new Set();
-    /** @type {Array<{ input: string, items: Array<{ id: string, type: 'noul'|'choice'|'score', instructions: string, criteria: any, meta: any }> }>} */
-    const runnableBatches = [];
-
-    // Validate all questions before short-circuiting on empty input or checking transport.
-    for (const batch of rawBatches) {
-        if (!batch || typeof batch !== 'object') {
-            continue;
-        }
-        const normalizedItems = normalizeQuestionsInput(batch.questions, usedIds);
-        const trimmedInput = String(batch.input ?? '').trim();
-        if (trimmedInput && normalizedItems.length > 0) {
-            runnableBatches.push({
-                input: trimmedInput,
-                items: normalizedItems,
-            });
-        }
-    }
+    const runnableBatches = normalizeBatches(inputOrBatches, { preserveSourceItems: true });
+    const completedItems = new Set();
+    const answersByItem = new Map();
 
     if (runnableBatches.length === 0) {
         return {
-            results: {},
-            items: [],
+            completedItems,
+            answersByItem,
             activatedItems: [],
-            activatedIds: [],
             usage: { requestCount: 0, totalInputTokens: 0 },
+            error: null,
+            errors: [],
         };
     }
 
@@ -1411,12 +2099,26 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
         : resolveApiConfig(config);
 
     if (!apiConfig.isEndpointValid) {
-        throw new Error(tr('Invalid API endpoint URL.'));
+        return {
+            completedItems,
+            answersByItem,
+            activatedItems: [],
+            usage: { requestCount: 0, totalInputTokens: 0 },
+            error: new Error(tr('Invalid API endpoint URL.')),
+            errors: [],
+        };
     }
 
     const transport = resolveTransport(injectedTransport);
     if (!transport.hasKey(apiConfig.endpointUrl)) {
-        throw new Error(tr('Save an API key for this endpoint first.'));
+        return {
+            completedItems,
+            answersByItem,
+            activatedItems: [],
+            usage: { requestCount: 0, totalInputTokens: 0 },
+            error: new Error(tr('Save an API key for this endpoint first.')),
+            errors: [],
+        };
     }
 
     const limitOverrides = {
@@ -1428,34 +2130,32 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
     const effectiveMaxContextLength = limits.maxContextLength;
     const effectiveMaxQuestionsPerRequest = limits.maxQuestionsPerRequest;
 
-    /** @type {Array<{ input: string, items: Array<{ id: string, type: 'noul'|'choice'|'score', instructions: string, criteria: any, meta: any }>, debugMeta: { estimatedTokens: number, maxContextLength: number, questionContextReserve: number, maxQuestionsPerRequest: number, truncated: boolean } }>} */
+    /** @type {Array<{ input: string, entries: Array<{ sourceItem: object, preparedItem: object }>, debugMeta: object }>} */
     const chunks = [];
     for (const batch of runnableBatches) {
         let truncated = false;
         const resolved = resolveRequestBudget(apiConfig, batch.items, { ...limitOverrides, estimateTokens: estimate });
-        const itemTokenCounts = resolved.itemTokenCounts;
+        const itemTokenCounts = resolved.itemTokenCounts.slice();
         let budget = resolved.budget;
 
-        // Cap any single oversized question so it cannot exceed the per-question budget on its own.
-        const preparedItems = batch.items.map((item, idx) => {
+        // Never mutate batch.items so a subsequent larger-context API still receives full questions.
+        const itemEntries = batch.items.map((sourceItem, idx) => {
             if (itemTokenCounts[idx] <= budget.singleQuestionCap) {
-                return item;
+                return { sourceItem, preparedItem: sourceItem };
             }
-            const overhead = Math.max(0, itemTokenCounts[idx] - estimate(item.instructions));
+            const overhead = Math.max(0, itemTokenCounts[idx] - estimate(sourceItem.instructions));
             const maxInstrTokens = Math.max(16, budget.singleQuestionCap - overhead);
-            const nextInstructions = truncateTextToTokenBudget(item.instructions, maxInstrTokens, { estimate });
-            if (nextInstructions !== item.instructions) {
+            const nextInstructions = truncateTextToTokenBudget(sourceItem.instructions, maxInstrTokens, { estimate });
+            if (nextInstructions !== sourceItem.instructions) {
                 truncated = true;
-                const updatedItem = { ...item, instructions: nextInstructions };
+                const updatedItem = { ...sourceItem, instructions: nextInstructions };
                 itemTokenCounts[idx] = estimateQuestionTokens(updatedItem, estimate);
-                return updatedItem;
+                return { sourceItem, preparedItem: updatedItem };
             }
-            return item;
+            return { sourceItem, preparedItem: sourceItem };
         });
 
         if (truncated) {
-            // Keep batch.items referencing the prepared items so answersByItem lookups match during scoring.
-            batch.items = preparedItems;
             const { totalQuestionTokens, largestQuestionTokens } = summarizeTokenCounts(itemTokenCounts);
             budget = computeContextBudget({
                 maxContextLength: limits.maxContextLength,
@@ -1476,18 +2176,18 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
         }
 
         const availableForQuestions = Math.max(1, budget.effectiveBudget - inputTokens);
-        let chunkItems = [];
+        let chunkEntries = [];
         let chunkQuestionTokens = 0;
 
-        for (let i = 0; i < preparedItems.length; i++) {
-            const item = preparedItems[i];
+        for (let i = 0; i < itemEntries.length; i++) {
+            const entry = itemEntries[i];
             const itemTokens = itemTokenCounts[i];
-            const exceedsCount = chunkItems.length >= effectiveMaxQuestionsPerRequest;
-            const exceedsTokens = chunkItems.length > 0 && (chunkQuestionTokens + itemTokens > availableForQuestions);
+            const exceedsCount = chunkEntries.length >= effectiveMaxQuestionsPerRequest;
+            const exceedsTokens = chunkEntries.length > 0 && (chunkQuestionTokens + itemTokens > availableForQuestions);
             if (exceedsCount || exceedsTokens) {
                 chunks.push({
                     input: finalInput,
-                    items: chunkItems,
+                    entries: chunkEntries,
                     debugMeta: {
                         estimatedTokens: inputTokens + chunkQuestionTokens,
                         maxContextLength: effectiveMaxContextLength,
@@ -1496,17 +2196,17 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
                         truncated,
                     },
                 });
-                chunkItems = [];
+                chunkEntries = [];
                 chunkQuestionTokens = 0;
             }
-            chunkItems.push(item);
+            chunkEntries.push(entry);
             chunkQuestionTokens += itemTokens;
         }
 
-        if (chunkItems.length > 0) {
+        if (chunkEntries.length > 0) {
             chunks.push({
                 input: finalInput,
-                items: chunkItems,
+                entries: chunkEntries,
                 debugMeta: {
                     estimatedTokens: inputTokens + chunkQuestionTokens,
                     maxContextLength: effectiveMaxContextLength,
@@ -1522,14 +2222,18 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
     const onCallerAbort = () => batchController.abort(signal.reason);
     if (signal) {
         if (signal.aborted) {
-            batchController.abort(signal.reason);
-        } else {
-            signal.addEventListener('abort', onCallerAbort, { once: true });
+            throw createAbortError(signal);
         }
+        signal.addEventListener('abort', onCallerAbort, { once: true });
     }
 
-    const answersByItem = new Map();
+    const failedKeyIds = new Set();
+    const intermediateErrors = [];
+    let requestCount = 0;
     let totalInputTokens = 0;
+    let firstError = null;
+    let fatalError = null;
+
     const canRotate = typeof transport.listKeys === 'function' && typeof transport.rotateKey === 'function';
     const activeKeyCount = canRotate ? normalizeKeyEntries(transport.listKeys(apiConfig.endpointUrl)).length : 0;
     // Serialize chunks when rotating multiple keys so requests follow deterministic round-robin order with immediate fail-fast.
@@ -1541,36 +2245,59 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
     async function runWorker() {
         while (nextIndex < chunks.length) {
             if (batchController.signal.aborted) {
-                throw batchController.signal.reason ?? new DOMException('Aborted', 'AbortError');
+                return;
             }
             const current = nextIndex++;
             const chunk = chunks[current];
 
             try {
-                const { answersMap, usage } = await sendChunk({
+                const { answersMap, usage, keyErrors } = await sendChunk({
                     transport,
                     config: apiConfig,
                     input: chunk.input,
-                    items: chunk.items,
+                    items: chunk.entries.map(e => e.preparedItem),
                     signal: batchController.signal,
                     debug,
                     debugMeta: chunk.debugMeta,
+                    failedKeyIds,
                 });
 
+                if (Array.isArray(keyErrors) && keyErrors.length > 0) {
+                    intermediateErrors.push(...keyErrors);
+                }
+
+                requestCount++;
                 totalInputTokens += extractInputTokens(usage);
 
-                for (const item of chunk.items) {
-                    const answer = answersMap.get(item.id);
+                for (const { sourceItem, preparedItem } of chunk.entries) {
+                    completedItems.add(sourceItem);
+                    const answer = answersMap.get(preparedItem.id);
                     if (answer) {
-                        answersByItem.set(item, answer);
+                        answersByItem.set(sourceItem, answer);
                     }
                 }
             } catch (error) {
-                // Fail fast: abort remaining in-flight chunk requests when any chunk fails.
+                if (signal?.aborted) {
+                    fatalError = createAbortError(signal);
+                    if (!batchController.signal.aborted) {
+                        batchController.abort(fatalError);
+                    }
+                    return;
+                }
+                if (error instanceof RangeError) {
+                    fatalError = error;
+                    if (!batchController.signal.aborted) {
+                        batchController.abort(error);
+                    }
+                    return;
+                }
+                if (!firstError && !batchController.signal.aborted) {
+                    firstError = error;
+                }
                 if (!batchController.signal.aborted) {
                     batchController.abort(error);
                 }
-                throw error;
+                return;
             }
         }
     }
@@ -1582,6 +2309,159 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
         if (signal) {
             signal.removeEventListener('abort', onCallerAbort);
         }
+    }
+
+    if (fatalError) {
+        throw fatalError;
+    }
+
+    const activatedItems = [];
+    for (const sourceItem of completedItems) {
+        const scored = scoreQuestionAnswer(sourceItem, answersByItem.get(sourceItem), {
+            activationThreshold,
+            confidenceThreshold,
+        });
+        if (scored.activated) {
+            activatedItems.push({ id: sourceItem.id, meta: sourceItem.meta, ...scored });
+        }
+    }
+
+    return {
+        completedItems,
+        answersByItem,
+        activatedItems,
+        usage: {
+            requestCount,
+            totalInputTokens,
+        },
+        error: firstError,
+        errors: intermediateErrors,
+    };
+}
+
+/**
+ * Unified Decision Engine evaluation entry point.
+ * Accepts either a single `{ input, questions }` batch or an array of batches, and one or more
+ * ordered API configs (`configs` or `config`). On failure, retries remaining untried keys of
+ * the current API first (for retryable errors), then fails over only unfinished items to the
+ * next API while repacking against that API's own budget.
+ * @param {{ input: string, questions: any } | Array<{ input: string, questions: any }>} inputOrBatches Single batch or batch list
+ * @param {object} [options={}] Evaluation options
+ * @param {Array<ReturnType<typeof resolveApiConfig> | object>} [options.configs] Ordered API configs to try
+ * @param {ReturnType<typeof resolveApiConfig> | object} [options.config] Single API config or raw settings object
+ * @param {number} [options.activationThreshold=0.5] Minimum `noul` probability required for activation (0–1)
+ * @param {number|null} [options.confidenceThreshold=null] Optional minimum confidence (0–1)
+ * @param {number} [options.concurrency=DEFAULT_CONCURRENCY] Maximum parallel chunk requests
+ * @param {AbortSignal} [options.signal] Optional abort signal
+ * @param {{ send: Function, hasKey: Function }} [options.transport] Optional HTTP-level transport adapter
+ * @param {boolean} [options.debug=false] Whether to log full request and response payloads to console
+ * @returns {Promise<{ results: Record<string, any>, items: Array<object>, activatedItems: Array<object>, activatedIds: string[], usage: { requestCount: number, totalInputTokens: number }, errors: Array<object> }>}
+ */
+export async function evaluateDecisions(inputOrBatches, options = {}) {
+    const {
+        configs,
+        config,
+        activationThreshold = 0.5,
+        confidenceThreshold = null,
+        maxContextLength: maxContextOverride,
+        maxQuestionsPerRequest: maxQuestionsOverride,
+        questionContextReserve: questionReserveOverride,
+        estimateTokens: customEstimateTokens = estimateTokens,
+        concurrency = DEFAULT_CONCURRENCY,
+        signal,
+        transport: injectedTransport,
+        debug = false,
+    } = options;
+
+    // Validate all questions before short-circuiting on empty input or checking transport.
+    const runnableBatches = normalizeBatches(inputOrBatches);
+    if (runnableBatches.length === 0) {
+        return {
+            results: {},
+            items: [],
+            activatedItems: [],
+            activatedIds: [],
+            usage: { requestCount: 0, totalInputTokens: 0 },
+            errors: [],
+        };
+    }
+
+    const apiConfigs = resolveApiConfigs(configs ?? config, { enabledOnly: true });
+    if (apiConfigs.length === 0) {
+        throw new Error(tr('No enabled API configuration.'));
+    }
+
+    const transport = resolveTransport(injectedTransport);
+    const completedItems = new Set();
+    const answersByItem = new Map();
+    const apiErrors = [];
+    const intermediateErrors = [];
+    let totalRequestCount = 0;
+    let totalInputTokens = 0;
+
+    for (const apiConfig of apiConfigs) {
+        if (signal?.aborted) {
+            throw createAbortError(signal);
+        }
+
+        const remainingBatches = runnableBatches
+            .map(batch => ({
+                input: batch.input,
+                items: batch.items.filter(item => !completedItems.has(item)),
+            }))
+            .filter(batch => batch.items.length > 0);
+
+        if (remainingBatches.length === 0) {
+            break;
+        }
+
+        if (!apiConfig.isEndpointValid) {
+            const err = new Error(tr('Invalid API endpoint URL.'));
+            apiErrors.push({ apiConfig, error: err });
+            intermediateErrors.push(summarizeErrorRecord(err, apiConfig));
+            continue;
+        }
+        if (!transport.hasKey(apiConfig.endpointUrl)) {
+            const err = new Error(tr('Save an API key for this endpoint first.'));
+            apiErrors.push({ apiConfig, error: err });
+            intermediateErrors.push(summarizeErrorRecord(err, apiConfig));
+            continue;
+        }
+
+        const attempt = await evaluateDecisionsOnApi(remainingBatches, apiConfig, {
+            activationThreshold,
+            confidenceThreshold,
+            maxContextLength: maxContextOverride,
+            maxQuestionsPerRequest: maxQuestionsOverride,
+            questionContextReserve: questionReserveOverride,
+            estimateTokens: customEstimateTokens,
+            concurrency,
+            signal,
+            transport,
+            debug,
+        });
+
+        totalRequestCount += attempt.usage.requestCount;
+        totalInputTokens += attempt.usage.totalInputTokens;
+        for (const item of attempt.completedItems) {
+            completedItems.add(item);
+        }
+        for (const [item, answer] of attempt.answersByItem.entries()) {
+            answersByItem.set(item, answer);
+        }
+        if (Array.isArray(attempt.errors) && attempt.errors.length > 0) {
+            intermediateErrors.push(...attempt.errors);
+        }
+
+        if (attempt.error) {
+            apiErrors.push({ apiConfig, error: attempt.error });
+            intermediateErrors.push(...expandErrorRecords(attempt.error, apiConfig));
+        }
+    }
+
+    const hasUnfinished = runnableBatches.some(batch => batch.items.some(item => !completedItems.has(item)));
+    if (hasUnfinished) {
+        throw buildAllApisFailedError(apiErrors);
     }
 
     /** @type {Record<string, any>} */
@@ -1616,22 +2496,27 @@ export async function evaluateDecisions(inputOrBatches, options = {}) {
         activatedItems,
         activatedIds,
         usage: {
-            requestCount: chunks.length,
+            requestCount: totalRequestCount,
             totalInputTokens,
         },
+        errors: intermediateErrors,
     };
 }
 
 /**
- * Sends a minimal single-question request to verify endpoint, key configuration, and connectivity.
- * @param {ReturnType<typeof resolveApiConfig> | object} config Resolved API config or raw settings object
+ * Sends a minimal single-question request to verify one specific API endpoint, key, and connectivity
+ * without failing over to other configured APIs.
+ * @param {ReturnType<typeof resolveApiConfig> | object} config Resolved API config or raw entry object
  * @param {object} [options={}] Optional transport and abort signal
  * @param {{ send: Function, hasKey: Function }} [options.transport] Optional HTTP-level transport adapter
  * @param {AbortSignal} [options.signal] Optional abort signal
  * @param {boolean} [options.debug=false] Whether to log full request and response payloads to console
- * @returns {Promise<{ noul: number|null, confidence: number|null, usage: { requestCount: number, totalInputTokens: number } }>}
+ * @returns {Promise<{ noul: number|null, confidence: number|null, usage: { requestCount: number, totalInputTokens: number }, errors: Array<object> }>}
  */
 export async function testDecisionsConnection(config, options = {}) {
+    const singleConfig = (config && typeof config === 'object' && config.isEndpointValid !== undefined)
+        ? { ...config, enabled: true }
+        : resolveApiConfig({ ...(config ?? {}), enabled: true });
     const outcome = await evaluateDecisions(
         {
             input: 'Ping test.',
@@ -1644,7 +2529,7 @@ export async function testDecisionsConnection(config, options = {}) {
             ],
         },
         {
-            config,
+            configs: [singleConfig],
             transport: options.transport,
             signal: options.signal,
             debug: Boolean(options.debug),
@@ -1656,5 +2541,6 @@ export async function testDecisionsConnection(config, options = {}) {
         noul: typeof ping?.noul === 'number' ? ping.noul : null,
         confidence: typeof ping?.confidence === 'number' ? ping.confidence : null,
         usage: outcome.usage,
+        errors: outcome.errors ?? [],
     };
 }

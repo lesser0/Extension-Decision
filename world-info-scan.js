@@ -6,14 +6,16 @@
  */
 
 import { resolveThresholds } from './settings.js';
-import { resolveRequestBudget } from './decision-api.js';
+import { resolveRequestBudget, buildAllApisFailedError, expandErrorRecords } from './decision-api.js';
+import { tr } from './i18n.js';
 import {
     MATCH_SOURCE_FIELDS,
     WORLD_INFO_POSITION,
     DEFAULT_DEPTH,
     DEFAULT_MAX_SCAN_DEPTH,
     resolveEffectiveScanDepth,
-    buildContextInputs,
+    buildContextParts,
+    packContextBodyItems,
 } from './prompt-builder.js';
 import { substituteSideEffectFreeMacros } from './safe-macros.js';
 
@@ -40,6 +42,7 @@ const DEFAULT_GENERATION_TYPE_TRIGGERS = Object.freeze([
 ]);
 
 const MAX_ENTRY_CONTENT_CHARS = 5000;
+const MAX_LOG_ENTRY_CONTENT_CHARS = 80;
 const UNLIMITED_RECURSION_SAFETY_CAP = 50;
 const GROUP_GENERATION_MODE_APPEND_DISABLED = 2;
 const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
@@ -177,6 +180,31 @@ function truncateContent(content) {
         return trimmed;
     }
     return `${trimmed.slice(0, MAX_ENTRY_CONTENT_CHARS)}...`;
+}
+
+/**
+ * Formats an activated entry concisely for per-round console summary logs,
+ * keeping its title and an opening content snippet when long.
+ * @param {object} entry Activated World Info entry
+ * @returns {string}
+ */
+function formatMatchedEntryForLog(entry) {
+    const key = getEntryKey(entry);
+    const title = String(entry?.comment ?? '').trim();
+    const normalizedContent = String(entry?.content ?? '').replace(/\s+/g, ' ').trim();
+    const snippet = normalizedContent.length > MAX_LOG_ENTRY_CONTENT_CHARS
+        ? `${normalizedContent.slice(0, MAX_LOG_ENTRY_CONTENT_CHARS)}...`
+        : normalizedContent;
+    if (title && snippet) {
+        return `[${key}] ${title}: ${snippet}`;
+    }
+    if (title) {
+        return `[${key}] ${title}`;
+    }
+    if (snippet) {
+        return `[${key}] ${snippet}`;
+    }
+    return `[${key}]`;
 }
 
 /**
@@ -341,17 +369,63 @@ export function createWorldInfoScanner(host) {
         }
     }
 
-    function getSkippedReason(type, settings, apiConfig, hasApiKey) {
+    function notifySessionComplete(activeScan) {
+        if (!activeScan || activeScan.resultNotified || activeScan.evaluatedPassCount === 0) {
+            return;
+        }
+        activeScan.resultNotified = true;
+        host.notifyComplete?.({
+            status: activeScan.errors.length > 0 ? 'warning' : 'success',
+            matchedCount: activeScan.matchedKeys.size,
+            evaluatedCount: activeScan.evaluatedKeys.size,
+            errors: activeScan.errors,
+        });
+    }
+
+    function finishSession(activeScan) {
+        notifySessionComplete(activeScan);
+        clearSession(activeScan);
+    }
+
+    function getConfiguredApiList() {
+        if (typeof host.getApiConfigs === 'function') {
+            const list = host.getApiConfigs();
+            return Array.isArray(list) ? list.filter(Boolean) : [];
+        }
+        const single = typeof host.getApiConfig === 'function' ? host.getApiConfig() : null;
+        return single ? [single] : [];
+    }
+
+    function summarizeApiConfigsForDebug(apiConfigs) {
+        return apiConfigs.map(cfg => ({
+            id: cfg.id || undefined,
+            name: cfg.name || undefined,
+            apiFormat: cfg.apiFormat,
+            endpointUrl: cfg.endpointUrl,
+            model: cfg.model,
+            authMode: cfg.authMode,
+            isEndpointValid: Boolean(cfg.isEndpointValid),
+            hasApiKey: Boolean(cfg.isEndpointValid && host.hasApiKey(cfg.endpointUrl)),
+            maxContextLength: cfg.maxContextLength,
+            questionContextReserve: cfg.questionContextReserve,
+            maxQuestionsPerRequest: cfg.maxQuestionsPerRequest,
+        }));
+    }
+
+    function getSkippedReason(type, settings, apiConfigs) {
         if (!settings.worldInfoEnabled) {
             return 'disabled';
         }
         if (type === 'quiet') {
             return 'quiet';
         }
-        if (!apiConfig.isEndpointValid) {
+        if (apiConfigs.length === 0) {
+            return 'no_enabled_api';
+        }
+        if (!apiConfigs.some(cfg => cfg.isEndpointValid)) {
             return 'invalid_endpoint';
         }
-        if (!hasApiKey) {
+        if (!apiConfigs.some(cfg => cfg.isEndpointValid && host.hasApiKey(cfg.endpointUrl))) {
             return 'missing_api_key';
         }
         return null;
@@ -392,6 +466,9 @@ export function createWorldInfoScanner(host) {
             return;
         }
         const restored = restoreOriginalKeys(activeScan, entries);
+        const priorErrors = Array.isArray(activeScan.errors) ? [...activeScan.errors] : [];
+        const failPassPhase = activeScan.currentPassPhase;
+        activeScan.resultNotified = true;
         // Clear currentScan before replaying deferred entries so subsequent external emissions pass through.
         clearSession(activeScan);
         const restoredExternal = budgetOverflowed
@@ -414,7 +491,14 @@ export function createWorldInfoScanner(host) {
                 ...(stateObj ? { nextState } : {}),
             });
         }
-        host.notifyError(notifyPhase, error);
+        if (priorErrors.length > 0 || failPassPhase) {
+            host.notifyError(notifyPhase, error, {
+                errors: priorErrors,
+                ...(failPassPhase ? { passPhase: failPassPhase } : {}),
+            });
+        } else {
+            host.notifyError(notifyPhase, error);
+        }
     }
 
     async function restoreDeferredExternalActivations(activeSession, { sortedEntries = null, activatedEntries = null } = {}) {
@@ -586,7 +670,6 @@ export function createWorldInfoScanner(host) {
         name1,
         name2,
         context,
-        apiConfig,
         recursionMode = false,
     }) {
         /** @type {Map<string, { representative: object, effectiveScanDepth: number, items: Array<{ id: string, type: string, instructions: string, meta: object }> }>} */
@@ -631,11 +714,10 @@ export function createWorldInfoScanner(host) {
             });
         }
 
-        /** @type {Array<{ inputs: string[], items: Array<{ id: string, type: string, instructions: string, meta: object }> }>} */
+        /** @type {Array<{ parts: { additionalBlock: string, bodyItems: Array<{ text: string, subTexts: string[]|null }>, fullText: string }, items: Array<{ id: string, type: string, instructions: string, meta: object }> }>} */
         const buckets = [];
         for (const group of grouped.values()) {
-            const { maxInputTokens } = resolveRequestBudget(apiConfig, group.items).budget;
-            const inputs = buildContextInputs({
+            const parts = buildContextParts({
                 visibleMessages: recursionMode ? [] : visibleMessages,
                 effectiveScanDepth: recursionMode ? 0 : group.effectiveScanDepth,
                 entry: group.representative,
@@ -644,10 +726,9 @@ export function createWorldInfoScanner(host) {
                 activatedContextEntries,
                 authorsNoteContext,
                 isContinue: recursionMode ? false : isContinue,
-                maxInputTokens,
-            }).filter(Boolean);
-            if (inputs.length > 0) {
-                buckets.push({ inputs, items: group.items });
+            });
+            if (parts.fullText) {
+                buckets.push({ parts, items: group.items });
             }
         }
         return buckets;
@@ -800,7 +881,7 @@ export function createWorldInfoScanner(host) {
         }
 
         const settings = host.getSettings();
-        const apiConfig = host.getApiConfig();
+        const apiConfigs = getConfiguredApiList();
         const wiSettings = host.getWorldInfoSettings();
         const context = host.getContext();
 
@@ -818,7 +899,6 @@ export function createWorldInfoScanner(host) {
             name1: context.name1 ?? '',
             name2: context.name2 ?? '',
             context,
-            apiConfig,
             recursionMode,
         });
 
@@ -826,18 +906,18 @@ export function createWorldInfoScanner(host) {
             return [];
         }
 
-        const needsContextSplitting = groups.some(group => group.inputs.length > 1);
-        const totalSlices = groups.reduce((sum, group) => sum + group.inputs.length, 0);
-
         const { activationThreshold, confidenceThreshold } = resolveThresholds(settings);
         const debug = Boolean(settings.debug);
+        const passPhase = phase === 'recursion'
+            ? `recursion #${meta?.recursionRound ?? activeSession.recursionRound + 1}`
+            : phase;
+        activeSession.currentPassPhase = passPhase;
 
         if (debug) {
             console.log(`[Decision][Debug] World Info pass: ${phase}`, {
                 explicit: {
                     candidateCount: candidates.length,
                     bucketCount: groups.length,
-                    ...(needsContextSplitting ? { sliceCount: totalSlices } : {}),
                     ...(recursionMode ? { recursionMode: true } : {}),
                     ...(meta ?? {}),
                 },
@@ -849,88 +929,256 @@ export function createWorldInfoScanner(host) {
                     globalWorldInfoDepth: wiSettings.world_info_depth,
                     globalWorldInfoRecursive: wiSettings.world_info_recursive,
                     globalMaxRecursionSteps: wiSettings.world_info_max_recursion_steps,
-                    maxContextLength: apiConfig.maxContextLength,
-                    questionContextReserve: apiConfig.questionContextReserve,
-                    maxQuestionsPerRequest: apiConfig.maxQuestionsPerRequest,
+                    apis: summarizeApiConfigsForDebug(apiConfigs),
                 },
             });
         }
 
         const matchedSet = new Set();
-        let totalRequestCount = 0;
-        let totalInputTokens = 0;
-
-        async function runEvaluation(evalBatches) {
-            const outcome = await host.evaluateDecisions(evalBatches, {
-                config: apiConfig,
-                activationThreshold,
-                confidenceThreshold,
-                debug,
-            });
-            if (!isSessionCurrent(activeSession)) {
-                return null;
+        const remainingBodyEnd = new Map();
+        const allItems = [];
+        for (const group of groups) {
+            const initialEnd = group.parts.bodyItems.length > 0 ? group.parts.bodyItems.length : 1;
+            for (const item of group.items) {
+                remainingBodyEnd.set(item, initialEnd);
+                allItems.push(item);
             }
-            totalRequestCount += Number(outcome?.usage?.requestCount) || 0;
-            totalInputTokens += Number(outcome?.usage?.totalInputTokens) || 0;
-            return outcome;
         }
 
-        if (!needsContextSplitting) {
-            const outcome = await runEvaluation(groups.map(group => ({
-                input: group.inputs[0],
-                questions: group.items,
-            })));
-            if (!outcome) {
+        let totalRequestCount = 0;
+        let totalInputTokens = 0;
+        const apiErrors = [];
+        const passErrors = [];
+
+        async function runApiEvaluation(evalBatches, apiConfig) {
+            if (typeof host.evaluateDecisionsOnApi === 'function') {
+                const attempt = await host.evaluateDecisionsOnApi(evalBatches, apiConfig, {
+                    activationThreshold,
+                    confidenceThreshold,
+                    debug,
+                });
+                if (!isSessionCurrent(activeSession)) {
+                    return null;
+                }
+                totalRequestCount += Number(attempt?.usage?.requestCount) || 0;
+                totalInputTokens += Number(attempt?.usage?.totalInputTokens) || 0;
+                return attempt;
+            }
+
+            try {
+                const outcome = await host.evaluateDecisions(evalBatches, {
+                    config: apiConfig,
+                    activationThreshold,
+                    confidenceThreshold,
+                    debug,
+                });
+                if (!isSessionCurrent(activeSession)) {
+                    return null;
+                }
+                totalRequestCount += Number(outcome?.usage?.requestCount) || 0;
+                totalInputTokens += Number(outcome?.usage?.totalInputTokens) || 0;
+                const completedItems = new Set();
+                for (const batch of evalBatches) {
+                    const list = Array.isArray(batch?.questions) ? batch.questions : [];
+                    for (const item of list) {
+                        completedItems.add(item);
+                    }
+                }
+                return {
+                    completedItems,
+                    activatedItems: Array.isArray(outcome?.activatedItems) ? outcome.activatedItems : [],
+                    usage: outcome?.usage ?? { requestCount: 0, totalInputTokens: 0 },
+                    error: null,
+                    errors: Array.isArray(outcome?.errors) ? outcome.errors : [],
+                };
+            } catch (error) {
+                if (error instanceof RangeError) {
+                    throw error;
+                }
+                if (!isSessionCurrent(activeSession)) {
+                    return null;
+                }
+                return {
+                    completedItems: new Set(),
+                    activatedItems: [],
+                    usage: { requestCount: 0, totalInputTokens: 0 },
+                    error,
+                    errors: [],
+                };
+            }
+        }
+
+        function markCompleted(attempt, targetEndIndex) {
+            const activatedEntries = new Set();
+            for (const item of attempt.activatedItems ?? []) {
+                if (item?.meta) {
+                    matchedSet.add(item.meta);
+                    activatedEntries.add(item.meta);
+                }
+            }
+            for (const item of attempt.completedItems ?? []) {
+                if (activatedEntries.has(item.meta) || matchedSet.has(item.meta)) {
+                    remainingBodyEnd.set(item, 0);
+                } else {
+                    const prev = remainingBodyEnd.get(item) ?? 0;
+                    remainingBodyEnd.set(item, Math.min(prev, targetEndIndex));
+                }
+            }
+        }
+
+        function buildActiveSubGroups(apiConfig) {
+            const subGroups = [];
+            for (const group of groups) {
+                const byEnd = new Map();
+                for (const item of group.items) {
+                    const endIndex = remainingBodyEnd.get(item) ?? 0;
+                    if (matchedSet.has(item.meta) || endIndex <= 0) {
+                        continue;
+                    }
+                    let bucket = byEnd.get(endIndex);
+                    if (!bucket) {
+                        bucket = [];
+                        byEnd.set(endIndex, bucket);
+                    }
+                    bucket.push(item);
+                }
+                for (const [endIndex, items] of byEnd.entries()) {
+                    const subBodyItems = group.parts.bodyItems.length > 0
+                        ? group.parts.bodyItems.slice(0, endIndex)
+                        : [];
+                    const subFullText = subBodyItems.length > 0
+                        ? [group.parts.additionalBlock, ...subBodyItems.map(b => b.text)].filter(Boolean).join('\n\n').trim()
+                        : group.parts.fullText;
+                    const maxInputTokens = resolveRequestBudget(apiConfig, items).budget.maxInputTokens;
+                    const slices = packContextBodyItems(
+                        {
+                            additionalBlock: group.parts.additionalBlock,
+                            bodyItems: subBodyItems,
+                            fullText: subFullText,
+                        },
+                        { maxInputTokens },
+                    ).filter(slice => slice.text);
+                    if (slices.length > 0) {
+                        subGroups.push({ group, endIndex, items, slices });
+                    }
+                }
+            }
+            return subGroups;
+        }
+
+        apiLoop: for (const apiConfig of apiConfigs) {
+            if (!isSessionCurrent(activeSession)) {
                 return [];
             }
-            for (const item of outcome.activatedItems) {
-                matchedSet.add(item.meta);
+
+            const hasUnfinished = allItems.some(item => !matchedSet.has(item.meta) && (remainingBodyEnd.get(item) ?? 0) > 0);
+            if (!hasUnfinished) {
+                break;
             }
-        } else {
-            const singleSliceGroups = groups.filter(group => group.inputs.length === 1);
-            if (singleSliceGroups.length > 0) {
-                const outcome = await runEvaluation(singleSliceGroups.map(group => ({
-                    input: group.inputs[0],
-                    questions: group.items,
-                })));
-                if (!outcome) {
+
+            if (!apiConfig.isEndpointValid) {
+                const err = new Error(tr('Invalid API endpoint URL.'));
+                apiErrors.push({ apiConfig, error: err });
+                passErrors.push(...expandErrorRecords(err, apiConfig, passPhase));
+                continue;
+            }
+            if (!host.hasApiKey(apiConfig.endpointUrl)) {
+                const err = new Error(tr('Save an API key for this endpoint first.'));
+                apiErrors.push({ apiConfig, error: err });
+                passErrors.push(...expandErrorRecords(err, apiConfig, passPhase));
+                continue;
+            }
+
+            const subGroups = buildActiveSubGroups(apiConfig);
+            if (subGroups.length === 0) {
+                break;
+            }
+
+            const singleSliceSubGroups = subGroups.filter(sg => sg.slices.length === 1);
+            if (singleSliceSubGroups.length > 0) {
+                const attempt = await runApiEvaluation(
+                    singleSliceSubGroups.map(sg => ({
+                        input: sg.slices[0].text,
+                        questions: sg.items,
+                    })),
+                    apiConfig,
+                );
+                if (!attempt) {
                     return [];
                 }
-                for (const item of outcome.activatedItems) {
-                    matchedSet.add(item.meta);
+                if (Array.isArray(attempt.errors) && attempt.errors.length > 0) {
+                    for (const errRecord of attempt.errors) {
+                        passErrors.push(...expandErrorRecords(errRecord, apiConfig, passPhase));
+                    }
+                }
+                markCompleted(attempt, 0);
+                if (attempt.error) {
+                    apiErrors.push({ apiConfig, error: attempt.error });
+                    passErrors.push(...expandErrorRecords(attempt.error, apiConfig, passPhase));
+                    continue apiLoop;
                 }
             }
 
-            // Evaluate oversized slices newest-to-oldest, dropping entries activated in earlier slices.
-            for (const group of groups) {
-                if (group.inputs.length <= 1) {
+            // Evaluate oversized slices newest-to-oldest, dropping entries activated or finished in earlier slices.
+            for (const sg of subGroups) {
+                if (sg.slices.length <= 1) {
                     continue;
                 }
-                let remainingItems = group.items;
-                for (let i = group.inputs.length - 1; i >= 0 && remainingItems.length > 0; i--) {
-                    const outcome = await runEvaluation([{
-                        input: group.inputs[i],
-                        questions: remainingItems,
-                    }]);
-                    if (!outcome) {
+                for (let i = sg.slices.length - 1; i >= 0; i--) {
+                    const slice = sg.slices[i];
+                    const activeItems = sg.items.filter(
+                        item => !matchedSet.has(item.meta) && (remainingBodyEnd.get(item) ?? 0) > 0,
+                    );
+                    if (activeItems.length === 0) {
+                        break;
+                    }
+                    const attempt = await runApiEvaluation(
+                        [{ input: slice.text, questions: activeItems }],
+                        apiConfig,
+                    );
+                    if (!attempt) {
                         return [];
                     }
-                    for (const item of outcome.activatedItems) {
-                        matchedSet.add(item.meta);
+                    if (Array.isArray(attempt.errors) && attempt.errors.length > 0) {
+                        for (const errRecord of attempt.errors) {
+                            passErrors.push(...expandErrorRecords(errRecord, apiConfig, passPhase));
+                        }
                     }
-                    if (outcome.activatedItems.length > 0) {
-                        remainingItems = remainingItems.filter(item => !matchedSet.has(item.meta));
+                    markCompleted(attempt, slice.startIndex);
+                    if (attempt.error) {
+                        apiErrors.push({ apiConfig, error: attempt.error });
+                        passErrors.push(...expandErrorRecords(attempt.error, apiConfig, passPhase));
+                        continue apiLoop;
                     }
                 }
             }
+        }
+
+        const stillUnfinished = allItems.some(item => !matchedSet.has(item.meta) && (remainingBodyEnd.get(item) ?? 0) > 0);
+        if (stillUnfinished) {
+            throw buildAllApisFailedError(apiErrors);
         }
 
         const matched = candidates.filter(entry => matchedSet.has(entry));
 
-        console.debug(
-            `[Decision] Evaluated ${candidates.length} entries in ${totalRequestCount} request(s), `
-            + `${totalInputTokens} input tokens, matched ${matched.length}.`,
-        );
+        activeSession.evaluatedPassCount++;
+        if (passErrors.length > 0) {
+            activeSession.errors.push(...passErrors);
+        }
+        for (const entry of candidates) {
+            activeSession.evaluatedKeys.add(getEntryKey(entry));
+        }
+        for (const entry of matched) {
+            activeSession.matchedKeys.add(getEntryKey(entry));
+        }
+
+        const summary = `[Decision] Evaluated ${candidates.length} entries in ${totalRequestCount} request(s), `
+            + `${totalInputTokens} input tokens, matched ${matched.length}`;
+        if (matched.length > 0) {
+            console.debug(`${summary}:\n${matched.map(entry => `  - ${formatMatchedEntryForLog(entry)}`).join('\n')}`);
+        } else {
+            console.debug(`${summary}.`);
+        }
 
         return matched;
     }
@@ -953,9 +1201,8 @@ export function createWorldInfoScanner(host) {
         try {
             reset();
             const settings = host.getSettings();
-            const apiConfig = host.getApiConfig();
-            const hasApiKey = apiConfig.isEndpointValid && host.hasApiKey(apiConfig.endpointUrl);
-            if (!getSkippedReason(type, settings, apiConfig, hasApiKey)) {
+            const apiConfigs = getConfiguredApiList();
+            if (!getSkippedReason(type, settings, apiConfigs)) {
                 currentScan = {
                     stage: 'preparing',
                     sawPreActiveEntriesLoad: false,
@@ -1010,10 +1257,9 @@ export function createWorldInfoScanner(host) {
     async function beginGeneration(coreChat, type) {
         try {
             const settings = host.getSettings();
-            const apiConfig = host.getApiConfig();
+            const apiConfigs = getConfiguredApiList();
             const wiSettings = host.getWorldInfoSettings();
-            const hasApiKey = apiConfig.isEndpointValid && host.hasApiKey(apiConfig.endpointUrl);
-            const skippedReason = getSkippedReason(type, settings, apiConfig, hasApiKey);
+            const skippedReason = getSkippedReason(type, settings, apiConfigs);
 
             if (settings.debug) {
                 const { activationThreshold, confidenceThreshold } = resolveThresholds(settings);
@@ -1024,11 +1270,7 @@ export function createWorldInfoScanner(host) {
                     },
                     inherited: {
                         worldInfoEnabled: Boolean(settings.worldInfoEnabled),
-                        apiFormat: apiConfig.apiFormat,
-                        endpointUrl: apiConfig.endpointUrl,
-                        model: apiConfig.model,
-                        authMode: apiConfig.authMode,
-                        hasApiKey,
+                        apis: summarizeApiConfigsForDebug(apiConfigs),
                         activationThreshold,
                         confidenceThreshold,
                         scanDepth: settings.scanDepth,
@@ -1036,9 +1278,6 @@ export function createWorldInfoScanner(host) {
                         globalWorldInfoDepth: wiSettings.world_info_depth,
                         globalWorldInfoRecursive: wiSettings.world_info_recursive,
                         globalMaxRecursionSteps: wiSettings.world_info_max_recursion_steps,
-                        maxContextLength: apiConfig.maxContextLength,
-                        questionContextReserve: apiConfig.questionContextReserve,
-                        maxQuestionsPerRequest: apiConfig.maxQuestionsPerRequest,
                     },
                     skippedReason,
                 });
@@ -1101,6 +1340,12 @@ export function createWorldInfoScanner(host) {
                 currentDelayLevel: 0,
                 remainingDelayLevels: [],
                 fallbackSingleStep: wiSettings.world_info_max_recursion_steps === 1,
+                errors: [],
+                evaluatedPassCount: 0,
+                currentPassPhase: null,
+                evaluatedKeys: new Set(),
+                matchedKeys: new Set(),
+                resultNotified: false,
             };
         } catch (error) {
             const pending = currentScan?.deferredExternalActivations ?? [];
@@ -1252,7 +1497,11 @@ export function createWorldInfoScanner(host) {
 
             if (matched.length > 0) {
                 await applyMatchedEntries(activeSession, matched);
+                if (!isSessionCurrent(activeSession)) {
+                    return;
+                }
             }
+            notifySessionComplete(activeSession);
         } catch (error) {
             await recoverNativeFallback(activeSession, {
                 phase: 'single_step',
@@ -1320,7 +1569,7 @@ export function createWorldInfoScanner(host) {
 
                 if (args.budget?.overflowed) {
                     args.state.next = scanStateEnum.NONE;
-                    clearSession(activeSession);
+                    finishSession(activeSession);
                     return;
                 }
 
@@ -1384,21 +1633,21 @@ export function createWorldInfoScanner(host) {
 
             if (args.budget?.overflowed) {
                 args.state.next = scanStateEnum.NONE;
-                clearSession(activeSession);
+                finishSession(activeSession);
                 return;
             }
 
             // Recursion ends immediately when there are no newly activated entries, even if additionalLines exist.
             if (activeSession.lastActivatedContextEntries.length === 0) {
                 args.state.next = scanStateEnum.NONE;
-                clearSession(activeSession);
+                finishSession(activeSession);
                 return;
             }
 
             // Stop before calling API if ST's global max recursion steps will break the next loop anyway.
             if (wiSettings.world_info_max_recursion_steps > 0 && args.state.loopCount >= wiSettings.world_info_max_recursion_steps) {
                 args.state.next = scanStateEnum.NONE;
-                clearSession(activeSession);
+                finishSession(activeSession);
                 return;
             }
 
@@ -1419,7 +1668,7 @@ export function createWorldInfoScanner(host) {
 
             if (activeSession.recursionRound >= maxRounds) {
                 args.state.next = scanStateEnum.NONE;
-                clearSession(activeSession);
+                finishSession(activeSession);
                 return;
             }
 
@@ -1443,7 +1692,7 @@ export function createWorldInfoScanner(host) {
                         continue;
                     }
                     args.state.next = scanStateEnum.NONE;
-                    clearSession(activeSession);
+                    finishSession(activeSession);
                     return;
                 }
 
@@ -1466,7 +1715,7 @@ export function createWorldInfoScanner(host) {
                         continue;
                     }
                     args.state.next = scanStateEnum.NONE;
-                    clearSession(activeSession);
+                    finishSession(activeSession);
                     return;
                 }
 
@@ -1505,12 +1754,12 @@ export function createWorldInfoScanner(host) {
                 }
 
                 args.state.next = scanStateEnum.NONE;
-                clearSession(activeSession);
+                finishSession(activeSession);
                 return;
             }
 
             args.state.next = scanStateEnum.NONE;
-            clearSession(activeSession);
+            finishSession(activeSession);
         } catch (error) {
             if (isSessionCurrent(activeSession)) {
                 await recoverNativeFallback(activeSession, {

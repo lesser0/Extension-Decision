@@ -9,6 +9,8 @@ import {
     DEFAULT_MAX_SCAN_DEPTH,
     MATCH_SOURCE_FIELDS,
     resolveEffectiveScanDepth,
+    buildContextParts,
+    packContextBodyItems,
     buildContextInput,
     buildContextInputs,
 } from '../prompt-builder.js';
@@ -543,5 +545,43 @@ describe('buildContextInputs ordered multi-input splitting', () => {
             'system: AN_BOT_TEXT_12345',
             'assistant: M2',
         ]);
+    });
+
+    it('tracks bodyItems slice index ranges and preserves subText coverage boundaries on packContextBodyItems', () => {
+        const parts = buildContextParts({
+            visibleMessages: [
+                { role: 'user', content: 'M1' },
+                { role: 'assistant', content: 'M2' },
+            ],
+            effectiveScanDepth: 2,
+            entry: {},
+            globalScanData: {},
+            authorsNoteContext: {
+                active: true,
+                moduleName: '2_floating_prompt',
+                position: EXTENSION_PROMPT_TYPES.IN_CHAT,
+                depth: 1,
+                role: EXTENSION_PROMPT_ROLES.SYSTEM,
+            },
+            scanInjections: [
+                { key: '2_floating_prompt', text: 'AN_BODY_TEXT_12345', position: EXTENSION_PROMPT_TYPES.IN_CHAT, depth: 1, role: EXTENSION_PROMPT_ROLES.SYSTEM },
+            ],
+            activatedContextEntries: [
+                { entry: { position: WORLD_INFO_POSITION.ANTop, order: 1 }, content: 'AN_TOP_TEXT_12345' },
+                { entry: { position: WORLD_INFO_POSITION.ANBottom, order: 1 }, content: 'AN_BOT_TEXT_12345' },
+            ],
+        });
+
+        const packed = packContextBodyItems(parts, { maxInputTokens: 30, estimateTokens: charEstimator });
+        assert.deepEqual(
+            packed.map(slice => ({ text: slice.text, startIndex: slice.startIndex, endIndex: slice.endIndex })),
+            [
+                { text: 'user: M1', startIndex: 0, endIndex: 1 },
+                { text: 'system: AN_TOP_TEXT_12345', startIndex: 1, endIndex: 2 },
+                { text: 'system: AN_BODY_TEXT_12345', startIndex: 2, endIndex: 2 },
+                { text: 'system: AN_BOT_TEXT_12345', startIndex: 2, endIndex: 2 },
+                { text: 'assistant: M2', startIndex: 2, endIndex: 3 },
+            ],
+        );
     });
 });

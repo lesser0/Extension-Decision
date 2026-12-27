@@ -21,48 +21,169 @@
 }
 
 .decision-settings .decision-connection-body {
-    padding: 8px 10px 2px;
+    padding: 8px 10px 8px;
 }
 
-.decision-settings .decision-field {
+.decision-settings .decision-api-toolbar {
+    margin-bottom: 4px;
+}
+
+.decision-settings .decision-add-api-btn {
+    width: auto;
+    white-space: nowrap;
+}
+
+.decision-settings .decision-api-list-hint {
+    display: block;
+    margin-bottom: 6px;
+}
+
+.decision-settings .decision-api-list {
+    gap: 4px;
+}
+
+.decision-settings .decision-api-list:empty::after {
+    content: attr(data-empty-text);
+    font-size: 0.9em;
+    opacity: 0.7;
+    display: block;
+    text-align: center;
+    padding: 6px 0;
+}
+
+.decision-settings .decision-api-item {
+    gap: 6px;
+    padding: 4px 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.15));
+    border-radius: 8px;
+    background-color: var(--black30a, rgba(0, 0, 0, 0.12));
+}
+
+.decision-settings .decision-api-item.is-disabled .decision-api-info {
+    opacity: 0.55;
+    text-decoration: line-through;
+}
+
+.decision-settings .decision-api-info {
+    min-width: 0;
+}
+
+.decision-settings .decision-api-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.decision-settings .decision-api-meta {
+    font-size: 0.85em;
+    opacity: 0.8;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.decision-settings .decision-api-meta.is-configured {
+    color: var(--active, #4caf50);
+    opacity: 1;
+}
+
+.decision-settings .decision-api-meta.is-invalid {
+    color: var(--SmartThemeQuoteColor, #d4a72c);
+    opacity: 1;
+}
+
+.decision-settings .decision-api-actions {
+    gap: 4px;
+    flex: 0 0 auto;
+}
+
+.decision-settings .decision-api-toggle-wrap {
+    position: relative;
+    cursor: pointer;
+    margin: 0 2px;
+}
+
+.decision-settings .decision-api-enabled {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+    margin: 0;
+}
+
+.decision-settings .decision-api-enabled:focus-visible ~ .decision-toggle-on,
+.decision-settings .decision-api-enabled:focus-visible ~ .decision-toggle-off {
+    outline: 1px solid var(--SmartThemeQuoteColor, #d4a72c);
+    border-radius: 3px;
+}
+
+.decision-settings .decision-api-enabled:checked ~ .decision-toggle-on,
+.decision-settings .decision-api-enabled:not(:checked) ~ .decision-toggle-off {
+    display: inline-block;
+}
+
+.decision-settings .decision-api-enabled:checked ~ .decision-toggle-off,
+.decision-settings .decision-api-enabled:not(:checked) ~ .decision-toggle-on {
+    display: none;
+}
+
+.decision-settings .decision-toggle-off {
+    opacity: 0.5;
+}
+
+.decision-settings .decision-api-edit,
+.decision-settings .decision-api-delete {
+    width: auto;
+    padding: 3px 6px;
+}
+
+.decision-api-editor {
+    text-align: left;
+}
+
+.decision-settings .decision-field,
+.decision-api-editor .decision-field {
     display: flex;
     flex-direction: column;
     gap: 4px;
     margin-bottom: 10px;
 }
 
-.decision-settings .decision-label {
+.decision-settings .decision-label,
+.decision-api-editor .decision-label {
     font-weight: 600;
 }
 
-.decision-settings .decision-hint {
+.decision-settings .decision-hint,
+.decision-api-editor .decision-hint {
     opacity: 0.75;
     line-height: 1.3;
 }
 
-.decision-settings .decision-key-row {
+.decision-api-editor .decision-key-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
 }
 
-.decision-settings .decision-key-button-container {
+.decision-api-editor .decision-key-button-container {
     display: inline-flex;
     align-items: center;
 }
 
-.decision-settings .decision-key-status {
+.decision-api-editor .decision-key-status {
     font-size: 0.9em;
     opacity: 0.85;
 }
 
-.decision-settings .decision-key-status.is-configured {
+.decision-api-editor .decision-key-status.is-configured {
     color: var(--active, #4caf50);
     opacity: 1;
 }
 
-.decision-settings .decision-test-btn {
+.decision-api-editor .decision-test-btn {
     margin-left: auto;
     width: auto;
     white-space: nowrap;
@@ -85,7 +206,8 @@
     text-align: center;
 }
 
-.decision-settings .decision-warning {
+.decision-settings .decision-warning,
+.decision-api-editor .decision-warning {
     padding: 6px 8px;
     margin-bottom: 8px;
     border-radius: 4px;

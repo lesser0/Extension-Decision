@@ -10,12 +10,19 @@ import {
     truncateTextToTokenBudget,
     resolveRequestBudget,
     resolveApiConfig,
+    resolveApiConfigs,
     resetKeyRotationState,
     getEndpointApiKeyCount,
     hasEndpointApiKey,
     evaluateDecisions,
+    evaluateDecisionsOnApi,
+    buildAllApisFailedError,
     testDecisionsConnection,
     formatDecisionError,
+    formatDecisionBriefError,
+    formatDecisionErrorDetails,
+    formatDecisionToast,
+    createNotificationReporter,
     createErrorReporter,
 } from '../decision-api.js';
 
@@ -543,6 +550,7 @@ describe('multi-bucket chunking, fail-fast cancellation, and connection test', (
             noul: 0.99,
             confidence: 0.95,
             usage: { requestCount: 1, totalInputTokens: 12 },
+            errors: [],
         });
     });
 
@@ -1058,7 +1066,8 @@ describe('multi-key round-robin rotation and serialization', () => {
             { id: 'key-beta', active: false, value: 'SUPER_SECRET_BETA' },
         ];
         try {
-            // HTTP error on multi-key request
+            // HTTP 429 retries remaining untried keys before throwing last key error metadata.
+            const tried429 = [];
             await assert.rejects(
                 () => evaluateDecisions(
                     { input: 'ctx', questions: 'Q1' },
@@ -1067,28 +1076,37 @@ describe('multi-key round-robin rotation and serialization', () => {
                         transport: {
                             hasKey: () => true,
                             listKeys: () => multiKeys,
-                            rotateKey: async () => {},
-                            send: async () => jsonResponse('Quota exceeded', 429),
+                            rotateKey: async (_u, id) => {
+                                for (const k of multiKeys) k.active = k.id === id;
+                            },
+                            send: async () => {
+                                tried429.push(multiKeys.find(k => k.active)?.id);
+                                return jsonResponse('Quota exceeded', 429);
+                            },
                         },
                     },
                 ),
                 (error) => {
-                    assert.equal(error.decisionRequest?.keyId, 'key-alpha');
-                    assert.equal(error.decisionRequest?.keyIndex, 1);
+                    assert.deepEqual(tried429, ['key-alpha', 'key-beta']);
+                    assert.equal(error.decisionRequest?.keyId, 'key-beta');
+                    assert.equal(error.decisionRequest?.keyIndex, 2);
                     assert.equal(error.decisionRequest?.keyCount, 2);
                     assert.equal(error.decisionRequest?.status, 429);
                     assert.equal(JSON.stringify(error.decisionRequest).includes('SUPER_SECRET'), false);
                     const formatted = formatDecisionError('World Info', error);
                     assert.equal(
                         formatted,
-                        'Decision (World Info): Request failed: HTTP 429: Quota exceeded (key ID: key-alpha)',
+                        'Decision (World Info): Request failed: HTTP 429: Quota exceeded (key ID: key-beta)',
                     );
                     assert.equal(formatted.includes('SUPER_SECRET'), false);
                     return true;
                 },
             );
 
-            // Rotate error on multi-key request
+            // Rotate error retries the remaining key before throwing.
+            const rotateAttempts = [];
+            for (const k of multiKeys) k.active = false;
+            resetKeyRotationState();
             await assert.rejects(
                 () => evaluateDecisions(
                     { input: 'ctx', questions: 'Q2' },
@@ -1097,12 +1115,16 @@ describe('multi-key round-robin rotation and serialization', () => {
                         transport: {
                             hasKey: () => true,
                             listKeys: () => multiKeys,
-                            rotateKey: async () => { throw new Error('Rotate boom'); },
-                            send: async () => jsonResponse({}),
+                            rotateKey: async (_u, id) => {
+                                rotateAttempts.push(id);
+                                throw new Error('Rotate boom');
+                            },
+                            send: async () => { throw new Error('Should not send'); },
                         },
                     },
                 ),
                 (error) => {
+                    assert.deepEqual(rotateAttempts, ['key-alpha', 'key-beta']);
                     assert.equal(error.decisionRequest?.keyId, 'key-beta');
                     assert.equal(error.decisionRequest?.keyIndex, 2);
                     assert.equal(error.decisionRequest?.keyCount, 2);
@@ -1110,8 +1132,9 @@ describe('multi-key round-robin rotation and serialization', () => {
                     return true;
                 },
             );
+            multiKeys[0].active = true;
 
-            // Transport error on multi-key request
+            // Transport error retries untried key and preserves keyId metadata.
             await assert.rejects(
                 () => evaluateDecisions(
                     { input: 'ctx', questions: 'Q3' },
@@ -1120,7 +1143,9 @@ describe('multi-key round-robin rotation and serialization', () => {
                         transport: {
                             hasKey: () => true,
                             listKeys: () => multiKeys,
-                            rotateKey: async () => {},
+                            rotateKey: async (_u, id) => {
+                                for (const k of multiKeys) k.active = k.id === id;
+                            },
                             send: async () => { throw new TypeError('Failed to fetch'); },
                         },
                     },
@@ -1161,12 +1186,230 @@ describe('multi-key round-robin rotation and serialization', () => {
         }
     });
 
-    it('createErrorReporter deduplicates repeated error objects and formats request vs local failures', () => {
+    it('retries remaining keys on 429 and skips already-failed keys for later chunks, while skipping key retry on 400/404', async () => {
+        resetKeyRotationState();
+        const url = 'https://retry.example/v1/decisions';
+        const keys = [
+            { id: 'k1', active: true },
+            { id: 'k2', active: false },
+            { id: 'k3', active: false },
+        ];
+        const sent = [];
+        const config = resolveApiConfig({ apiFormat: API_FORMATS.GEMINI, apiEndpoint: url, maxQuestionsPerRequest: 1 });
+        const transport = {
+            hasKey: () => true,
+            listKeys: () => keys,
+            rotateKey: async (_u, id) => {
+                for (const k of keys) k.active = k.id === id;
+            },
+            send: async (req) => {
+                const active = keys.find(k => k.active)?.id;
+                sent.push({ key: active, q: Object.keys(req.body.questions)[0] });
+                if (active === 'k1') {
+                    return jsonResponse('Rate limited', 429);
+                }
+                const answers = Object.fromEntries(
+                    Object.keys(req.body.questions).map(id => [id, { type: 'noul', noul: 0.7 }]),
+                );
+                return jsonResponse({ answers, usage: { total_input_tokens: 5 } });
+            },
+        };
+
+        try {
+            const outcome = await evaluateDecisions(
+                { input: 'ctx', questions: ['Q1', 'Q2', 'Q3'] },
+                { configs: [config], transport },
+            );
+            assert.equal(outcome.activatedIds.length, 3);
+            assert.deepEqual(sent, [
+                { key: 'k1', q: 'q_0' },
+                { key: 'k2', q: 'q_0' },
+                { key: 'k3', q: 'q_1' },
+                { key: 'k2', q: 'q_2' },
+            ]);
+
+            // Non-key 404 skips remaining keys and fails over immediately to API #2.
+            const backupCalls = [];
+            const primary404Calls = [];
+            const backupConfig = resolveApiConfig({
+                name: 'Backup',
+                apiFormat: API_FORMATS.GEMINI,
+                apiEndpoint: 'https://backup.example/v1/decisions',
+            });
+            const outcome404 = await evaluateDecisions(
+                { input: 'ctx', questions: 'Q1' },
+                {
+                    configs: [config, backupConfig],
+                    transport: {
+                        hasKey: () => true,
+                        listKeys: reqUrl => (reqUrl === url ? keys : [{ id: 'b1', active: true }]),
+                        rotateKey: async () => {},
+                        send: async (req) => {
+                            if (req.url === url) {
+                                primary404Calls.push(req.url);
+                                return jsonResponse('Model not found', 404);
+                            }
+                            backupCalls.push(req.url);
+                            return jsonResponse({ answers: { q_0: { type: 'noul', noul: 0.9 } }, usage: { total_input_tokens: 4 } });
+                        },
+                    },
+                },
+            );
+            assert.equal(primary404Calls.length, 1);
+            assert.equal(backupCalls.length, 1);
+            assert.equal(outcome404.results.q_0.noul, 0.9);
+        } finally {
+            resetKeyRotationState();
+        }
+    });
+
+    it('fails over only unfinished items across APIs, preserves untruncated questions for larger APIs, skips invalid/keyless APIs, and aggregates errors', async () => {
+        resetKeyRotationState();
+        const longQuestion = 'L'.repeat(4000);
+        const apiDisabled = resolveApiConfig({ id: 'd', name: 'Disabled', enabled: false, apiEndpoint: 'https://disabled.example/v1' });
+        const apiInvalid = resolveApiConfig({ id: 'i', name: 'Invalid', apiEndpoint: 'ftp://bad.example/v1' });
+        const apiNoKey = resolveApiConfig({ id: 'n', name: 'NoKey', apiEndpoint: 'https://nokey.example/v1' });
+        const api1 = resolveApiConfig({
+            id: 'a1',
+            name: 'SmallAPI',
+            apiFormat: API_FORMATS.GEMINI,
+            apiEndpoint: 'https://small.example/v1/decisions',
+            maxContextLength: 1024,
+            questionContextReserve: 200,
+            maxQuestionsPerRequest: 1,
+        });
+        const api2 = resolveApiConfig({
+            id: 'a2',
+            name: 'LargeAPI',
+            apiFormat: API_FORMATS.OPENAI,
+            apiEndpoint: 'https://large.example/v1/decisions',
+            maxContextLength: 128000,
+            questionContextReserve: 20000,
+            maxQuestionsPerRequest: 10,
+        });
+
+        assert.equal(resolveApiConfigs({ apis: [apiDisabled, api1, api2] }).length, 2);
+
+        const seenByApi2 = [];
+        const outcome = await evaluateDecisions(
+            {
+                input: 'shared context',
+                questions: [
+                    { id: 'short_q', instructions: 'Short question' },
+                    { id: 'long_q', instructions: longQuestion },
+                ],
+            },
+            {
+                configs: [apiDisabled, apiInvalid, apiNoKey, api1, api2],
+                concurrency: 1,
+                transport: {
+                    hasKey: reqUrl => reqUrl !== apiNoKey.endpointUrl,
+                    send: async (req) => {
+                        if (req.url === api1.endpointUrl) {
+                            if (Object.hasOwn(req.body.questions, 'short_q')) {
+                                return jsonResponse({
+                                    answers: { short_q: { type: 'noul', noul: 0.8 } },
+                                    usage: { total_input_tokens: 10 },
+                                });
+                            }
+                            assert.ok(req.body.questions.long_q.instructions.length < longQuestion.length);
+                            return jsonResponse('Upstream down', 503);
+                        }
+                        seenByApi2.push(...req.body.questions);
+                        return jsonResponse({
+                            answers: req.body.questions.map(q => ({ name: q.name, type: 'predicate', probability: 0.9 })),
+                            usage: { input_tokens: 20 },
+                        });
+                    },
+                },
+            },
+        );
+
+        assert.equal(seenByApi2.length, 1);
+        assert.equal(seenByApi2[0].name, 'long_q');
+        assert.equal(seenByApi2[0].instructions, longQuestion);
+        assert.deepEqual(outcome.activatedIds, ['short_q', 'long_q']);
+        assert.deepEqual(outcome.usage, { requestCount: 2, totalInputTokens: 30 });
+
+        // Aggregated error contains non-secret attempt info when all APIs fail.
+        await assert.rejects(
+            () => evaluateDecisions(
+                { input: 'ctx', questions: 'Q1' },
+                {
+                    configs: [api1, api2],
+                    transport: {
+                        hasKey: () => true,
+                        listKeys: reqUrl => (reqUrl === api1.endpointUrl ? [{ id: 's-key', active: true }] : [{ id: 'l-key', active: true }]),
+                        rotateKey: async () => {},
+                        send: async req => jsonResponse(req.url === api1.endpointUrl ? 'Small fail' : 'Large fail', 500),
+                    },
+                },
+            ),
+            (err) => {
+                assert.match(err.message, /All configured APIs failed \(2\)/);
+                assert.match(err.message, /SmallAPI: HTTP 500: Small fail/);
+                assert.match(err.message, /LargeAPI: HTTP 500: Large fail/);
+                assert.equal(err.decisionRequest?.attempts?.length, 2);
+                return true;
+            },
+        );
+
+        // External AbortSignal stops immediately without failing over to API #2.
+        const controller = new AbortController();
+        let api2Called = false;
+        await assert.rejects(
+            () => evaluateDecisions(
+                { input: 'ctx', questions: 'Q1' },
+                {
+                    configs: [api1, api2],
+                    signal: controller.signal,
+                    transport: {
+                        hasKey: () => true,
+                        send: async (req) => {
+                            if (req.url === api1.endpointUrl) {
+                                controller.abort(new DOMException('Stopped', 'AbortError'));
+                                throw new DOMException('Stopped', 'AbortError');
+                            }
+                            api2Called = true;
+                            return jsonResponse({});
+                        },
+                    },
+                },
+            ),
+        );
+        assert.equal(api2Called, false);
+
+        // Local RangeError does not fail over to API #2.
+        await assert.rejects(
+            () => evaluateDecisionsOnApi(
+                { input: 'ctx', questions: [{ id: 'bad', type: 'choice', instructions: 'Pick', criteria: ['only-one'] }] },
+                api1,
+                { transport: { hasKey: () => true, send: async () => jsonResponse({}) } },
+            ),
+            RangeError,
+        );
+
+        // testDecisionsConnection stays isolated to one API config.
+        await assert.rejects(
+            () => testDecisionsConnection(api1, {
+                transport: {
+                    hasKey: () => true,
+                    send: async () => jsonResponse('Down', 502),
+                },
+            }),
+            /HTTP 502: Down/,
+        );
+
+        // buildAllApisFailedError with empty list throws clear message.
+        assert.match(buildAllApisFailedError([]).message, /No enabled API configuration/);
+    });
+
+    it('createErrorReporter deduplicates repeated error objects and formats brief toast with full copyable details', () => {
         const logs = [];
         const toasts = [];
         const reportError = createErrorReporter({
             logError: (...args) => logs.push(args),
-            notifyError: msg => toasts.push(msg),
+            notifyToast: toast => toasts.push(toast),
         });
 
         const reqError = new Error('HTTP 502: Upstream error');
@@ -1178,7 +1421,10 @@ describe('multi-key round-robin rotation and serialization', () => {
         assert.equal(logs[0][0], '[Decision] World Info — Decision request failed:');
         assert.equal(logs[0][2].phase, 'initial');
         assert.equal(logs[0][2].keyId, 'k2');
-        assert.equal(toasts[0], 'Decision (World Info): Request failed: HTTP 502: Upstream error (key ID: k2)');
+        assert.equal(toasts[0].level, 'error');
+        assert.equal(toasts[0].message, 'Decision (World Info) failed: HTTP 502: Upstream error. Click to copy details.');
+        assert.match(toasts[0].details, /Decision \(World Info\): Request failed: HTTP 502: Upstream error \(key ID: k2\)/);
+        assert.match(toasts[0].details, /Context: initial, https:\/\/example\.test\/api, key ID: k2 \(2\/3\)/);
 
         const localError = new Error('bad state');
         assert.equal(reportError('/decision-threshold', localError), true);
@@ -1186,10 +1432,11 @@ describe('multi-key round-robin rotation and serialization', () => {
         assert.equal(logs.length, 2);
         assert.equal(toasts.length, 2);
         assert.equal(logs[1][0], '[Decision] /decision-threshold failed:');
-        assert.equal(toasts[1], 'Decision (/decision-threshold) failed: bad state');
+        assert.equal(toasts[1].message, 'Decision (/decision-threshold) failed: bad state. Click to copy details.');
+        assert.match(toasts[1].details, /Decision \(\/decision-threshold\) failed: bad state/);
 
         assert.equal(reportError('Decision.getDecisionSettings', 'primitive boom'), true);
-        assert.equal(toasts[2], 'Decision (Decision.getDecisionSettings) failed: primitive boom');
+        assert.equal(toasts[2].message, 'Decision (Decision.getDecisionSettings) failed: primitive boom. Click to copy details.');
     });
 
     it('createErrorReporter suppresses toasts when shouldNotify is false unless forceNotify is true', () => {
@@ -1211,6 +1458,191 @@ describe('multi-key round-robin rotation and serialization', () => {
         assert.equal(reportError('Test Connection', connectionError, null, { forceNotify: true }), true);
         assert.equal(logs.length, 2);
         assert.equal(toasts.length, 1);
-        assert.equal(toasts[0], 'Decision (Test Connection) failed: conn failure');
+        assert.equal(toasts[0], 'Decision (Test Connection) failed: conn failure. Click to copy details.');
+    });
+
+    it('createNotificationReporter gates error vs debug warning/success toasts and supports forceNotify', () => {
+        const logs = [];
+        const toasts = [];
+        let errorEnabled = false;
+        let debugEnabled = false;
+        const { reportError, reportOutcome } = createNotificationReporter({
+            logError: (...args) => logs.push(args),
+            notifyToast: toast => toasts.push(toast),
+            shouldNotifyError: () => errorEnabled,
+            shouldNotifyDebug: () => debugEnabled,
+        });
+
+        assert.equal(reportOutcome('World Info', { level: 'success', summary: '1/2 matched' }), false);
+        assert.equal(reportOutcome('World Info', { level: 'warning', summary: '1/2 matched', errors: [{ message: 'HTTP 429' }] }), false);
+        assert.equal(reportOutcome('/decision-threshold', { level: 'error', error: new Error('bad') }), false);
+        assert.equal(toasts.length, 0);
+
+        // forceNotify overrides gating for Test Connection
+        assert.equal(reportOutcome('Test Connection', { level: 'success', summary: 'noul: 0.9000, confidence: 0.8000' }, { forceNotify: true }), true);
+        assert.equal(toasts.at(-1).level, 'success');
+        assert.equal(toasts.at(-1).details, null);
+
+        // Error-only mode emits errors but suppresses warnings/successes
+        errorEnabled = true;
+        assert.equal(reportError('World Info', new Error('fatal')), true);
+        assert.equal(reportOutcome('World Info', { level: 'warning', errors: [{ message: 'recovered' }] }), false);
+        assert.equal(reportOutcome('World Info', { level: 'success', summary: '2/3 matched' }), false);
+        assert.equal(logs.length, 1);
+        assert.equal(toasts.length, 2);
+
+        // Debug mode enables warnings and successes without console spam
+        debugEnabled = true;
+        assert.equal(reportOutcome('World Info', { level: 'warning', summary: '2/3 matched', errors: [{ status: 429, keyId: 'k1', message: 'HTTP 429: limit' }] }), true);
+        assert.equal(toasts.at(-1).level, 'warning');
+        assert.equal(toasts.at(-1).message, 'Decision (World Info) succeeded with 1 error(s): HTTP 429: limit (2/3 matched). Click to copy details.');
+        assert.match(toasts.at(-1).details, /\[1\] \(key ID: k1\) HTTP 429: limit/);
+        assert.equal(reportOutcome('World Info', { level: 'warning', summary: '2/3 matched', errors: [{ status: 429, keyId: 'k1', message: 'HTTP 429: limit' }, { errorName: 'TypeError', keyId: 'k2', message: 'Failed to fetch' }] }), true);
+        assert.equal(toasts.at(-1).message, 'Decision (World Info) succeeded with 2 error(s): HTTP 429, TypeError (2/3 matched). Click to copy details.');
+        assert.equal(reportOutcome('World Info', { level: 'success', summary: '2/3 matched' }), true);
+        assert.equal(toasts.at(-1).level, 'success');
+        assert.equal(toasts.at(-1).message, 'Decision (World Info) succeeded (2/3 matched).');
+        assert.equal(logs.length, 1);
+    });
+
+    it('formats brief errors, full untruncated details, and records recovered multi-key/multi-API errors', async () => {
+        resetKeyRotationState();
+        assert.equal(formatDecisionBriefError(new Error('x'.repeat(120))).length, 83);
+        const httpErr = new Error('HTTP 502: ' + 'z'.repeat(300));
+        httpErr.decisionRequest = { status: 502, url: 'https://example.test/v1', keyId: 'k-1' };
+        assert.equal(formatDecisionBriefError(httpErr), `HTTP 502: ${'z'.repeat(80)}...`);
+        const detail = formatDecisionErrorDetails('World Info', { level: 'error', error: httpErr });
+        assert.ok(detail.includes('z'.repeat(300)));
+        assert.equal(formatDecisionToast('World Info', { level: 'error', error: httpErr }).message, `Decision (World Info) failed: HTTP 502: ${'z'.repeat(80)}.... Click to copy details.`);
+
+        // Repeated identical error across multiple keys still shows both code and message
+        const sameKindErr = new Error('HTTP 429: Rate limit');
+        sameKindErr.decisionRequest = {
+            keyErrors: [
+                { status: 429, keyId: 'k1', message: 'HTTP 429: Rate limit' },
+                { status: 429, keyId: 'k2', message: 'HTTP 429: Rate limit' },
+            ],
+        };
+        assert.equal(formatDecisionBriefError(sameKindErr), 'HTTP 429: Rate limit');
+
+        // Multi-key retry recovers on k2 -> outcome.errors captures k1 failure without secrets
+        const url = 'https://recover.example/v1/decisions';
+        const keys = [
+            { id: 'rk1', active: true, value: 'TOP_SECRET_1' },
+            { id: 'rk2', active: false, value: 'TOP_SECRET_2' },
+        ];
+        const cfg1 = resolveApiConfig({ name: 'Primary', apiFormat: API_FORMATS.GEMINI, apiEndpoint: url });
+        const cfg2 = resolveApiConfig({ name: 'Backup', apiFormat: API_FORMATS.GEMINI, apiEndpoint: 'https://backup2.example/v1/decisions' });
+        try {
+            const recovered = await evaluateDecisions(
+                { input: 'ctx', questions: 'Q?' },
+                {
+                    configs: [cfg1, cfg2],
+                    transport: {
+                        hasKey: () => true,
+                        listKeys: reqUrl => (reqUrl === url ? keys : [{ id: 'bk1', active: true }]),
+                        rotateKey: async (_u, id) => {
+                            for (const k of keys) k.active = k.id === id;
+                        },
+                        send: async () => {
+                            const active = keys.find(k => k.active)?.id;
+                            if (active === 'rk1') {
+                                return jsonResponse('Rate limited', 429);
+                            }
+                            return jsonResponse({ answers: { q_0: { type: 'noul', noul: 0.9 } }, usage: { total_input_tokens: 5 } });
+                        },
+                    },
+                },
+            );
+            assert.equal(recovered.errors.length, 1);
+            assert.equal(recovered.errors[0].keyId, 'rk1');
+            assert.equal(recovered.errors[0].status, 429);
+            assert.equal(JSON.stringify(recovered.errors).includes('TOP_SECRET'), false);
+
+            // Multi-API failover where all APIs fail preserves per-key keyErrors in details without duplication
+            await assert.rejects(
+                () => evaluateDecisions(
+                    { input: 'ctx', questions: 'Q?' },
+                    {
+                        configs: [cfg1, cfg2],
+                        transport: {
+                            hasKey: () => true,
+                            listKeys: reqUrl => (reqUrl === url ? keys : [{ id: 'bk1', active: true }]),
+                            rotateKey: async (_u, id) => {
+                                for (const k of keys) k.active = k.id === id;
+                            },
+                            send: async req => {
+                                if (req.url === url) {
+                                    const active = keys.find(k => k.active)?.id;
+                                    return jsonResponse(active === 'rk1' ? 'Key 1 rate limited' : 'Key 2 forbidden', active === 'rk1' ? 429 : 403);
+                                }
+                                return jsonResponse('Backup fail', 503);
+                            },
+                        },
+                    },
+                ),
+                (error) => {
+                    assert.equal(formatDecisionBriefError(error), 'HTTP 429, HTTP 403, HTTP 503');
+                    assert.equal(error.decisionRequest.attempts[0].keyErrors.length, 2);
+                    const full = formatDecisionErrorDetails('World Info', { level: 'error', error });
+                    assert.match(full, /Decision \(World Info\) failed: All 2 APIs failed/);
+                    assert.match(full, /API attempts:/);
+                    assert.equal(full.split('Key 1 rate limited').length - 1, 1);
+                    assert.equal(full.split('Key 2 forbidden').length - 1, 1);
+                    assert.equal(full.split('Backup fail').length - 1, 1);
+                    assert.equal(full.split('key ID: rk2').length - 1, 1);
+                    assert.equal(full.split('HTTP 429').length - 1, 1);
+                    assert.equal(full.split('HTTP 403').length - 1, 1);
+                    assert.equal(full.split('HTTP 503').length - 1, 1);
+                    assert.equal(full.includes('TOP_SECRET'), false);
+                    return true;
+                },
+            );
+
+            // Chronological ordering with phase labels when earlier passes recovered before final failure
+            const earlier = [
+                { phase: 'initial', apiName: 'Primary', status: 429, keyId: 'rk1', keyIndex: 1, keyCount: 2, message: 'HTTP 429: Transient limit' },
+            ];
+            const finalMultiApi = new Error('All configured APIs failed (2)');
+            finalMultiApi.decisionRequest = {
+                attempts: [
+                    {
+                        apiName: 'Primary',
+                        keyErrors: [
+                            { status: 429, keyId: 'rk1', keyIndex: 1, keyCount: 2, message: 'HTTP 429: Rate limit' },
+                            { status: 403, keyId: 'rk2', keyIndex: 2, keyCount: 2, message: 'HTTP 403: Forbidden' },
+                        ],
+                    },
+                    { apiName: 'Backup', status: 503, message: 'HTTP 503: Unavailable' },
+                ],
+            };
+            const orderedDetails = formatDecisionErrorDetails('World Info', {
+                level: 'error',
+                error: finalMultiApi,
+                errors: earlier,
+                meta: { phase: 'scan' },
+                passPhase: 'recursion #1',
+            });
+            const earlierIdx = orderedDetails.indexOf('Earlier errors:');
+            const finalIdx = orderedDetails.indexOf('Final failure (recursion #1):');
+            assert.ok(earlierIdx !== -1 && finalIdx !== -1 && earlierIdx < finalIdx);
+            assert.match(orderedDetails, /\[1\] \(initial, Primary, key ID: rk1 \(1\/2\)\) HTTP 429: Transient limit/);
+            assert.match(orderedDetails, /Final failure \(recursion #1\):/);
+            assert.doesNotMatch(orderedDetails, /\bround \d+/);
+
+            const singleFinal = new Error('HTTP 500: Boom');
+            singleFinal.decisionRequest = { status: 500, apiName: 'Primary' };
+            const orderedSingle = formatDecisionErrorDetails('World Info', {
+                level: 'error',
+                error: singleFinal,
+                errors: earlier,
+                passPhase: 'recursion #1',
+            });
+            assert.match(orderedSingle, /Decision \(World Info\) failed: HTTP 429, HTTP 500/);
+            assert.ok(orderedSingle.indexOf('Earlier errors:') < orderedSingle.indexOf('Final failure (recursion #1):'));
+            assert.equal(orderedSingle.split('Boom').length - 1, 1);
+        } finally {
+            resetKeyRotationState();
+        }
     });
 });
