@@ -4,22 +4,27 @@ English | [简体中文](README_zh.md)
 
 [![License: LGPL-3.0](https://img.shields.io/github/license/lesser0/Extension-Decision)](LICENSE) [![Unit Tests](https://github.com/lesser0/Extension-Decision/actions/workflows/test.yml/badge.svg)](https://github.com/lesser0/Extension-Decision/actions/workflows/test.yml)
 
-Semantic World Info activation for SillyTavern powered by Decisions APIs (`noul`, `choice`, `score`), along with a unified decision evaluation interface for STscript and other extensions.
+Semantic World Info activation for SillyTavern using Decisions APIs (`noul`, `choice`, `score`), plus a decision interface for STscript and other extensions. It evaluates relevance from the active chat, character fields, Author's Note, and scannable extension prompts instead of matching literal keywords, regex, or vectors.
 
-- **Versus keyword / vector matching**: Evaluates relevance semantically using the active chat messages, character card fields, Author's Note, and scannable extension prompts rather than relying on literal keywords, complex regex patterns, or vector matching—reducing missed triggers and false activations while keeping context length focused on needed entries.
+## Use Cases
+
+- **Messy or brittle keywords**: A lorebook entry for a local fixer only has the keyword `Marlowe`, so talking about "the broker down by the docks" misses it. Meanwhile, a long entry on regional tax law uses the keyword `coin`, pulling the whole entry in whenever someone pays for a drink. Decision checks whether the entry is actually relevant to the current scene.
+- **Too many Constant (blue) entries**: Large character cards and lorebooks often mark dozens of locations, factions, and side characters as Constant so they won't be missed, taking up context on every turn. Switch the ones you don't always need to Normal (green) and leave their keywords empty. Decision can still activate them from their title and content when they come up.
+- **Chatting in English with a foreign-language card**: If you play a Japanese card whose lorebook keys are in Japanese (e.g., `seitokai`, `kekkai`, `bunkasai`) while chatting in English ("the student council president puts up a barrier before the school festival"), literal keyword matching won't fire. Decision matches meaning across languages without requiring you to translate the keys.
+- **Natural-language conditions for card authors**: When a trigger is hard to express with keywords or regex, add a condition wrapped in `~...~` while keeping regular keywords as fallback for users without this extension. For example, keep `lie, hide` and add `~Activate when {{user}} is bluffing, dodging the question, or hiding something~`.
+- **Variable-based conditions**: Macros inside keys are evaluated without side effects, so you can combine chat variables with scene context, e.g. `~Current trust is {{getvar::trust}}; activate only when trust >= 70 and {{user}} asks about {{char}}'s past~`.
+- **Loading rules or style prompts only when needed**: Combat rules, pacing notes, or formatting guidelines don't have to sit in your constant prompt during casual scenes. Put them in Normal entries with a condition like `~Activate during a fight or chase~` so they only load when relevant.
+- **Semantic checks in STscript and extensions**: `/decision-decide` and `window.Decision` support `noul` (yes/no), `choice`, and `score`, so Quick Replies or other extensions can classify scene mood to switch BGM or rate an action to update RPG variables without another call to your main model.
 
 ## Features
 
-- **Native fallback**: Automatically restores original keywords and deferred vector activations if a decision request fails, falling back to SillyTavern's native activation flow.
-- **Marked keyword overrides**: Wrap decision-specific activation conditions in `~...~` (double tildes such as `~~...~~` are excluded) alongside native keywords. When present, only the unwrapped marked texts are sent to the decision API while other keywords are excluded; if primary keys contain marked entries, unmarked secondary filter keys are also omitted unless marked. All original keys remain intact for native keywords fallback.
-- **Full native World Info compatibility**: Preserves constant and disabled entries, trigger-type filters, character filters, decorators (`@@activate` / `@@dont_activate`), timed effects (`delay` / `sticky` / `cooldown`), selective logic hints, recursive scanning and delayed recursion, inclusion groups, probability, and token budget control.
-- **Side-effect-free macro evaluation**: Compatible with both the experimental and legacy macro engines; intercepts state-mutating macros (such as `setvar`, `addvar`, and `incvar`) before evaluation so chat variables are never polluted.
-- **Context budget control and sequential slicing**: Splits batches automatically by context token budget and max questions per batch. Oversized contexts are evaluated sequentially across complete messages and injected entries from newest to oldest, pruning already-activated entries and falling back natively if any slice returns an error (such as an HTTP 429 TPM rate limit).
-- **Ordered multi-API failover with per-API repacking**: Configure multiple APIs in priority order inside **Connection**. When an API fails mid-batch or mid-slice, only unfinished questions and remaining context slices fail over to the next enabled API, repacked against that API's own context and batch limits without losing full question text.
-- **Automatic multi-key rotation and retry**: When multiple API keys are configured for the same endpoint host in SillyTavern's Key Manager, keys rotate sequentially in round-robin order and serialize requests per host. On retryable errors (`401`, `402`, `403`, `408`, `429`, `5xx`, network/rotate errors), remaining untried keys for that API are tried before failing over to the next API; non-key `4xx` errors (such as `400`/`404`) fail over immediately. Manually switching the active key resets the rotation cursor.
-- **Unified public API**: Exposes `/decision-*` slash commands and the `window.Decision` JavaScript API supporting `noul` (yes/no probability), `choice` (single choice), and `score` (ordered rubric rating).
-- **Native security**: No Server Plugin is required. API keys are stored server-side through SillyTavern 1.20.0 `providerRequests` and remain invisible to the extension.
-- **Multilingual UI**: Includes English and Simplified Chinese interfaces.
+- **Marked keyword overrides (`~...~` / `～...～`)**: Wrap decision-only conditions in single tildes (`~~...~~` is ignored). When present, only the unwrapped marked text is sent to the Decision API, and unmarked secondary filter keys are skipped when primary keys have markers. Original keys remain untouched for native fallback.
+- **Native World Info compatibility**: Keeps constant/disabled entries, trigger and character filters, `@@activate` / `@@dont_activate`, timed effects (`delay` / `sticky` / `cooldown`), selective logic hints, recursion and delayed recursion (including single-step mode when global **Max Recursion Steps** is `1`), inclusion groups, probability, token budget, and dry-run isolation.
+- **Side-effect-free macros**: Works with both experimental and legacy macro engines while neutralizing state-mutating macros (`setvar`, `addvar`, `incvar`, etc.) so chat variables are never modified.
+- **Context slicing & native fallback**: Splits large batches by token/question limits and scans oversized contexts from newest to oldest, skipping entries once activated. Skips quiet generations or unconfigured setups; if requests fail, it aborts remaining calls and restores original keys and deferred Vector Storage entries for SillyTavern's native matching.
+- **Multi-API failover & multi-key rotation**: Configure multiple APIs in priority order and multiple keys per host. On retryable errors (rate limits, auth, server/network errors), untried keys are tried first before failing over unfinished items to the next enabled API, repacked for that API's limits.
+- **Public API**: Exposes `/decision-*` slash commands and `window.Decision` for `noul`, `choice`, and `score`.
+- **Native security**: API keys are stored server-side through SillyTavern 1.20.0 `providerRequests` and remain invisible to the extension. Server Plugin is not required.
 
 ## Screenshot
 
@@ -28,7 +33,7 @@ Semantic World Info activation for SillyTavern powered by Decisions APIs (`noul`
 ## Requirements
 
 - **SillyTavern**: `>= 1.20.0` (requires the `providerRequests` v1 API)
-- **Decision API account and key**: You must provide an API key for the selected provider or compatible endpoint
+- **Decision API account and key**: Provide an API key for the selected provider or compatible endpoint
 
 ## Installation
 
@@ -42,36 +47,24 @@ Install through SillyTavern's built-in extension manager:
    ```
 4. Confirm the installation and reload the page when prompted.
 
-> Extension data can be cleared with **Clean extension data** in the extension manager, which resets all settings to their defaults.
+> Extension data can be cleared with **Clean extension data** in the extension manager, resetting all settings to their defaults.
 
 ## Quick Start
 
 1. Open **Extensions > Decision** and expand **Connection**.
-2. Click **Add API** (or click the edit button on the default entry) to open the connection editor popup.
-3. Choose an **API Format** (defaults to `Gemini Decisions`). Optionally fill in **Name (optional)**, **API Endpoint (optional)**, and **Model (optional)**.
-4. Click **Manage API Key** and save one or more API keys for the active endpoint host in SillyTavern's Key Manager.
-5. Click **Test Connection** to verify this entry (does not fail over to other APIs), then click **Save**.
-6. Keep **Enable for World Info** checked to use semantic activation in place of native World Info matching.
+2. Click **Add API** (or edit the default entry) to open the connection editor.
+3. Choose an **API Format** (defaults to `Gemini Decisions`) and optionally fill in **Name**, **API Endpoint**, and **Model**.
+4. Click **Manage API Key** and save one or more keys for the active host in SillyTavern's Key Manager.
+5. Click **Test Connection** to check this entry (does not fail over), then click **Save**.
+6. Keep **Enable for World Info** checked.
 
 ## Settings
 
 ### Connection (collapsed by default)
 
-Add, drag to reorder, toggle, edit (in an overlay popup), or delete API entries. Entries are tried in order from top to bottom; existing single-API settings migrate automatically into the first entry.
-
-Each API entry supports:
-
-| Setting | Default | Description |
-| --- | --- | --- |
-| Name (optional) | Empty | Display label in the API list |
-| API Format | `Gemini Decisions` | `Gemini Decisions`, `Jev / System One`, or `OpenAI Decisions` |
-| API Endpoint (optional) | Format default | Accepts `http://` or `https://` URLs only; embedded credentials are not allowed |
-| Auth Method | Synced to format | `x-goog-api-key` or `Authorization: Bearer` |
-| API Key | Not configured | Stored server-side via SillyTavern `providerRequests`; multiple keys rotate and retry automatically |
-| Model (optional) | Format default | Leave empty to use the selected format's default model |
-| Max Context Length (optional) | Format default | Per-request token budget including context and questions (`1024–2000000`) |
-| Question Context Reserve (optional) | Format default | Maximum tokens reserved for question definitions (`64–2000000`) |
-| Max Questions per Batch (optional) | Format default | Maximum number of questions per request (`1–10000`) |
+- **API list**: Add, drag to reorder, toggle, edit in a popup, or delete entries. Requests try enabled entries from top to bottom. Existing single-API settings migrate automatically into the first entry.
+- **API Endpoint (optional)**: Accepts `http://` or `https://` URLs only; embedded credentials are not allowed. **Auth Method** follows the selected format, and **API Key** is stored server-side via `providerRequests`.
+- **Budget overrides (optional)**: Adjust **Max Context Length** (`1024–2000000`), **Question Context Reserve** (`64–2000000`), and **Max Questions per Batch** (`1–10000`). Leave empty to use the format defaults below.
 
 ### API Format Defaults
 
@@ -87,25 +80,17 @@ Each API entry supports:
 | --- | --- | --- |
 | Enable for World Info | On | Intercepts generations to evaluate World Info entries semantically |
 | Activation Threshold | `0.5` | Minimum `noul` probability (`0–1`) required to activate an entry |
-| Confidence Threshold (optional) | `0.2` | Minimum `confidence` required when provided by the API; leave empty to disable filtering |
-| Scan Depth (optional) | Empty | Overrides both global and per-entry World Info scan depths; leave empty to follow World Info settings |
-| Max Recursion Depth (optional) | `2` | Follows the global **Recursive Scan** toggle. `0` = no limit; leave empty to follow global World Info recursion settings. A warning banner appears if global **Max Recursion Steps** is lower than this limit |
-| Show error notifications | On | Shows brief error notifications via toast (Test Connection always shows results) |
-| Debug logging | Off | Logs requests, responses, bucketing, and fallback details to the browser console without exposing plaintext keys, and shows warning/success toasts |
+| Confidence Threshold (optional) | `0.2` | Minimum `confidence` required when provided by the API; leave empty to disable |
+| Scan Depth (optional) | Empty | Overrides global and per-entry World Info scan depths; leave empty to follow World Info settings |
+| Max Recursion Depth (optional) | `2` | Follows the global **Recursive Scan** toggle. `0` = no limit; leave empty to follow global recursion settings. Shows a warning if global **Max Recursion Steps** is lower |
+| Show error notifications | On | Shows one brief toast per call on failure; click error or warning toasts to copy the full non-secret details (**Test Connection** always notifies) |
+| Debug logging | Off | Logs `[Decision][Debug]` request/response, bucketing, fallback, and per-round activated entries (title and opening snippet) to the console without plaintext keys, and enables warning/success toasts |
 
 ## Testing Status
 
 - **Gemini Decisions** and **Jev / System One**: Live-tested with SillyTavern 1.20.0+ and built-in Vector Storage.
-- **OpenAI Decisions**: Wire encoding, response normalization, and budget splitting are covered by unit tests; live endpoint testing has not yet been performed.
+- **OpenAI Decisions**: Wire encoding, response normalization, and budget splitting are unit-tested; not yet live-tested against a real endpoint.
 - **Text Completion connections**: Not separately live-tested.
-
-## Native Compatibility and Fallback
-
-- **Skip conditions**: Quiet generations (`quiet`), disabled state, invalid endpoint URL, or missing API key skip semantic scanning and let SillyTavern run its native flow.
-- **Dry Run isolation**: Concurrent dry-run scans do not interrupt active generation scans or affect timed effects.
-- **Single-step mode**: When global **Max Recursion Steps** is set to `1`, the extension switches to single-step mode and runs pre-activation and semantic evaluation during entry loading.
-- **Oversized context handling**: Single-slice buckets run first and oversized multi-slice buckets are evaluated sequentially from newest to oldest, pruning already-activated entries and stopping early when none remain. If any slice request fails (e.g. TPM/rate limits), the extension reports the error and falls back to native activation (including deferred Vector Storage entries) without leaking partial activations.
-- **Request-failure fallback**: Any failed or timed-out request fails fast, aborts sibling in-flight requests in the same batch, restores original keywords and deferred Vector Storage activations for native matching, and displays a source-attributed error notification.
 
 ## Slash Commands
 
@@ -116,17 +101,15 @@ Each API entry supports:
 | `/decision-confidence [0–1\|none\|clear\|null]` | Gets, sets, or clears the confidence threshold |
 | `/decision-scan-depth [0–1000\|none\|clear\|null]` | Gets, sets, or clears the scan depth override |
 | `/decision-wi-max-recursion [0–100\|none\|clear\|null]` | Gets, sets, or clears the max recursion depth override (`0` = no limit) |
-| `/decision-decide [args] <question text or JSON>` | Runs a single decision evaluation; per-call overrides do not modify saved settings |
+| `/decision-decide [args] <question text or JSON>` | Runs a single decision evaluation without modifying saved settings |
 
 ### `/decision-decide` Arguments
 
 - `type`: Question type for plain text input (`noul`, `choice`, or `score`; default `noul`).
 - `criteria`: JSON object or array of options or rubric levels for plain text input (do not wrap named JSON arguments in single quotes in STscript).
-- `input`: Custom context text; omits to build the default context from the active chat.
-- `threshold` / `confidence` / `scan_depth` / `max_recursion` / `max_context` / `question_reserve` / `max_questions`: Per-call setting overrides.
-- `return`: Output format: `object` (default), `bool`, `noul`, `choice`, `score`, `ids`, or standard STscript object return formats.
-
-Examples:
+- `input`: Custom context text; omit to build the default context from the active chat.
+- `threshold` / `confidence` / `scan_depth` / `max_recursion` / `max_context` / `question_reserve` / `max_questions`: Per-call overrides.
+- `return`: Output format (`object` default, `bool`, `noul`, `choice`, `score`, `ids`, or standard STscript object return formats).
 
 ```stscript
 /decision-decide return=bool "Are the speakers discussing travel plans?" | /echo
@@ -140,36 +123,26 @@ When enabled, the extension exposes a frozen global object at `window.Decision`:
 
 - **Constants**: `QUESTION_TYPES`, `API_FORMATS`, `AUTH_MODES`
 - **Methods**:
-  - `getDecisionSettings()`: Returns a copy of the non-secret setting fields (never includes API keys).
-  - `setDecisionSettings(patch)`: Validates and persists supported setting fields and syncs the settings panel UI.
+  - `getDecisionSettings()`: Returns a copy of non-secret setting fields.
+  - `setDecisionSettings(patch)`: Validates and persists supported settings, syncing the UI.
   - `buildDefaultInput({ scanDepth })`: Builds the default decision context string from the active chat.
-  - `decide(questions, options)`: Accepts a string, single question object, array, or map; supports mixed `noul` / `choice` / `score` questions and `AbortSignal`.
-  - `decideNoul(instructions, options)`: Convenience helper for a single `noul` question.
-  - `decideChoice(instructions, choicesOrCriteria, options)`: Convenience helper for a single `choice` question.
-  - `decideScore(instructions, levelsOrCriteria, options)`: Convenience helper for a single `score` question.
+  - `decide(questions, options)`: Accepts a string, question object, array, or map; supports mixed `noul` / `choice` / `score` questions and `AbortSignal`.
+  - `decideNoul(instructions, options)` / `decideChoice(instructions, choicesOrCriteria, options)` / `decideScore(instructions, levelsOrCriteria, options)`: Single-question convenience helpers.
 
 ## Data Handling, Costs, and Affiliation
 
-- **When data is sent**: Nothing is sent to any external service before you configure a valid endpoint and API key. No requests are sent when **Enable for World Info** is off or during quiet generations.
-- **Where data is sent**: Requests go only to the default endpoint for the selected format (`generativelanguage.googleapis.com`, `api.typesafe.ai`, or `api.openai.com`) or a custom endpoint you configure. There is no telemetry, analytics, or hidden tracking.
+- **When data is sent**: Nothing is sent before you configure a valid endpoint and API key. No requests are sent when **Enable for World Info** is off or during quiet generations.
+- **Where data is sent**: Only to the selected format's default endpoint (`generativelanguage.googleapis.com`, `api.typesafe.ai`, or `api.openai.com`) or a custom endpoint you configure. There is no telemetry, analytics, or hidden tracking.
 - **What data is sent**:
-  - **Test Connection**: Sends only a minimal fixed probe text (`Ping test.`) and a single connectivity question.
-  - **World Info scan**: Sends the current assembled context along with each candidate entry's title, trigger hints, filter condition hints, and macro/regex-processed content snippet (up to 5000 characters).
-  - **`/decision-decide` / `window.Decision.decide*`**: Sends the caller-provided `input` (or the default assembled chat context if omitted) and the question definitions.
-- **Key security**: API keys are stored server-side through SillyTavern 1.20.0 `providerRequests`, are invisible to the extension, are never written to `extensionSettings`, and are never logged or returned in plaintext (multi-key errors include only the non-secret `keyId`).
-- **Costs and affiliation**: Using third-party decision APIs requires your own account and may incur charges from the provider. The author has no commercial, organizational, or promotional affiliation with Google, Typesafe (Jev), OpenAI, or any other third-party API provider.
-
-## Error Handling and Debugging
-
-- All public entry points (`window.Decision.*`, `/decision-*`, **Test Connection**, and World Info scanning) emit a single brief toast per call based on its final outcome: `error`, `warning` (succeeded after intermediate errors), or `success`. Clicking an error or warning toast copies the full untruncated non-secret details to the clipboard.
-- Error toasts are controlled by **Show error notifications** (or **Debug logging**); warning and success toasts are shown when **Debug logging** is enabled. **Test Connection** always shows its result.
-- `createNotificationReporter` / `createErrorReporter` deduplicate repeated error objects across nested call chains; HTTP errors retain the full untruncated response body and multi-key failures append only the non-secret `keyId`.
-- Per-round World Info `console.debug` summaries also list the activated entries with their title and opening snippet (truncated when long).
-- Enable **Debug logging** to inspect `[Decision][Debug]` call arguments, request/response payloads, bucketing, and fallback events in the browser console.
+  - **Test Connection**: Only a fixed probe text (`Ping test.`) and a single connectivity question.
+  - **World Info scan**: The assembled context plus each candidate entry's title, trigger hints, filter hints, and macro/regex-processed content snippet (up to 5000 characters).
+  - **`/decision-decide` / `window.Decision.decide*`**: Caller-provided `input` (or the default assembled chat context if omitted) and the question definitions.
+- **Key security**: API keys are stored server-side via SillyTavern 1.20.0+ `providerRequests`, are never written to `extensionSettings`, and are never logged or returned in plaintext.
+- **Costs and affiliation**: Third-party decision APIs require your own account and may incur provider charges. The author has no commercial, organizational, or promotional affiliation with Google, Typesafe (Jev), OpenAI, or any other third-party API provider.
 
 ## Unit Tests
 
-All test files use Node.js's built-in `node:test` runner with zero external dependencies:
+Uses Node.js's built-in `node:test` runner with zero external dependencies:
 
 ```bash
 node --test tests/*.test.mjs
