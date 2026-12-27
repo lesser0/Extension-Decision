@@ -18,7 +18,7 @@ Semantic World Info activation for SillyTavern using Decisions APIs (`noul`, `ch
 
 ## Features
 
-- **Marked keyword overrides (`~...~` / `～...～`)**: Wrap decision-only conditions in single tildes (`~~...~~` is ignored). When present, only the unwrapped marked text is sent to the Decision API, and unmarked secondary filter keys are skipped when primary keys have markers. Original keys remain untouched for native fallback.
+- **Marked keyword overrides (`~...~`)**: Wrap decision-only conditions in single tildes (`~~...~~` is ignored). When present, only the unwrapped marked text is sent to the Decision API, and unmarked secondary filter keys are skipped when primary keys have markers. Original keys remain untouched for native fallback.
 - **Native World Info compatibility**: Keeps constant/disabled entries, trigger and character filters, `@@activate` / `@@dont_activate`, timed effects (`delay` / `sticky` / `cooldown`), selective logic hints, recursion and delayed recursion (including single-step mode when global **Max Recursion Steps** is `1`), inclusion groups, probability, token budget, and dry-run isolation.
 - **Side-effect-free macros**: Works with both experimental and legacy macro engines while neutralizing state-mutating macros (`setvar`, `addvar`, `incvar`, etc.) so chat variables are never modified.
 - **Context slicing & native fallback**: Splits large batches by token/question limits and scans oversized contexts from newest to oldest, skipping entries once activated. Skips quiet generations or unconfigured setups; if requests fail, it aborts remaining calls and restores original keys and deferred Vector Storage entries for SillyTavern's native matching.
